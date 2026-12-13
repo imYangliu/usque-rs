@@ -79,7 +79,7 @@ pub async fn configure_tun(cfg: &TunConfig, dev: &tun::Device) -> Result<()> {
             .execute()
             .await
             .context("failed to add IPv4 address")?;
-        log::info!("IPv4 address {addr}/32 added");
+        log::info!("IPv4 /32 added");
     }
 
     if let Some(ref ipv6) = cfg.ipv6 {
@@ -91,7 +91,7 @@ pub async fn configure_tun(cfg: &TunConfig, dev: &tun::Device) -> Result<()> {
             .execute()
             .await
             .context("failed to add IPv6 address")?;
-        log::info!("IPv6 address {addr}/128 added");
+        log::info!("IPv6 /128 added");
     }
 
     handle

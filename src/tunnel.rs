@@ -25,6 +25,7 @@ pub struct Tunnel {
     session: Session,
     stream: u64,
     prefix: Prefix,
+    ipv4: bool,
     ipv6: bool,
     established: bool,
     started: Instant,
@@ -38,6 +39,7 @@ struct Stats {
     tx_bytes: u64,
     rx_bytes: u64,
     invalid: u64,
+    filtered: u64,
     too_big: u64,
     congested: u64,
 }
@@ -53,6 +55,14 @@ struct PendingPacket {
 #[derive(Debug, thiserror::Error)]
 #[error("TUN I/O: {0}")]
 struct DeviceError(#[from] io::Error);
+
+fn disabled(packet: &[u8], ipv4: bool, ipv6: bool) -> bool {
+    match packet.first().map(|first| first >> 4) {
+        Some(4) => !ipv4,
+        Some(6) => !ipv6,
+        _ => false,
+    }
+}
 
 async fn read_first(
     dev: &mut (impl AsyncRead + Unpin),
@@ -128,6 +138,7 @@ impl Tunnel {
             session,
             stream,
             prefix: Prefix::new(stream / 4)?,
+            ipv4: true,
             ipv6,
             established: false,
             started,
@@ -231,6 +242,10 @@ impl Tunnel {
         cap: usize,
     ) -> Result<()> {
         let payload = &mut packet.frame.payload_mut()[..packet.len];
+        if disabled(payload, self.ipv4, self.ipv6) {
+            self.stats.filtered += 1;
+            return Ok(());
+        }
         if packet.len > cap {
             if packet::validate_incoming(payload).is_err() {
                 self.stats.invalid += 1;
@@ -272,6 +287,10 @@ impl Tunnel {
                 self.stats.invalid += 1;
                 continue;
             };
+            if disabled(payload, self.ipv4, self.ipv6) {
+                self.stats.filtered += 1;
+                continue;
+            }
             write_packet(dev, payload).await?;
             self.stats.rx += 1;
             self.stats.rx_bytes += payload.len() as u64;
@@ -282,8 +301,8 @@ impl Tunnel {
     fn report(&self) {
         let q = self.session.wire.conn.stats();
         let s = &self.stats;
-        log::info!("tunnel uptime={}s tx={} tx_bytes={} rx={} rx_bytes={} invalid={} too_big={} queue_drops={} lost={} retrans={} udp_pmtu={:?}",
-            self.started.elapsed().as_secs(),s.tx,s.tx_bytes,s.rx,s.rx_bytes,s.invalid,s.too_big,s.congested,q.lost,q.retrans,self.path_mtu());
+        log::info!("tunnel uptime={}s tx={} tx_bytes={} rx={} rx_bytes={} invalid={} filtered={} too_big={} queue_drops={} lost={} retrans={} udp_pmtu={:?}",
+            self.started.elapsed().as_secs(),s.tx,s.tx_bytes,s.rx,s.rx_bytes,s.invalid,s.filtered,s.too_big,s.congested,q.lost,q.retrans,self.path_mtu());
     }
 
     async fn forward(
@@ -349,6 +368,7 @@ impl Tunnel {
 /// Policy for the lifetime of a TUN interface (not an individual connection).
 pub struct TunnelOptions {
     pub mtu: usize,
+    pub ipv4: bool,
     pub ipv6: bool,
     pub always_reconnect: bool,
     pub reconnect_delay: Duration,
@@ -360,6 +380,7 @@ impl Default for TunnelOptions {
     fn default() -> Self {
         Self {
             mtu: 1280,
+            ipv4: true,
             ipv6: true,
             always_reconnect: false,
             reconnect_delay: Duration::from_secs(1),
@@ -421,6 +442,7 @@ pub async fn maintain(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     opts.validate()?;
+    ensure!(cfg.ipv4 || cfg.ipv6, "both IP families disabled");
     ensure!(
         (68..=65535).contains(&cfg.mtu),
         "TUN MTU must be in 68..65535"
@@ -448,18 +470,33 @@ pub async fn maintain(
                 packet=read_first(dev,cfg.mtu)=>packet?,
             };
         }
+        if pending
+            .as_mut()
+            .is_some_and(|p| disabled(&p.frame.payload_mut()[..p.len], cfg.ipv4, cfg.ipv6))
+        {
+            pending = None;
+            continue;
+        }
         let attempt = tokio::select! {
             ()=&mut shutdown=>return Ok(()),
             tunnel=Tunnel::connect(tls,opts,cfg.ipv6)=>tunnel,
         };
         match attempt {
             Ok(mut tunnel) => {
+                tunnel.ipv4 = cfg.ipv4;
                 log::info!(
                     "CONNECT-IP established, max IP datagram {} bytes",
                     tunnel.ip_limit()?
                 );
                 if let Some(hooks) = &cfg.hooks {
                     hooks.run(true, opts).await;
+                }
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| p.since.elapsed() >= opts.connect_timeout)
+                {
+                    log::warn!("expired pending packet during connection setup");
+                    pending = None;
                 }
                 let end = tokio::select! {
                     ()=&mut shutdown=>Ok(()),
@@ -629,5 +666,30 @@ async fn ready_small_packets_share_quic_packets_without_waiting_for_another_read
         "expected coalesced DATAGRAMs, sent {sent} packets"
     );
     assert_eq!(tun.stats.rx, 16);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn disabled_family_does_not_trigger_a_connection() -> Result<()> {
+    let mut peer = crate::test_peer::Peer::start(true, true).await?;
+    let (mut user, mut tun) = tokio::io::duplex(1024);
+    let mut packet = [0; 40];
+    packet[0] = 0x60;
+    packet[7] = 64;
+    user.write_all(&packet).await?;
+    let settings = TunnelOptions {
+        ipv6: false,
+        ..TunnelOptions::default()
+    };
+    maintain(
+        &mut tun,
+        &peer.tls,
+        &peer.options,
+        &settings,
+        tokio::time::sleep(Duration::from_millis(100)),
+    )
+    .await?;
+    assert!(peer.requests.try_recv().is_err());
     Ok(())
 }

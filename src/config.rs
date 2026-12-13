@@ -2,9 +2,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
-#[cfg(feature = "registration")]
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 #[cfg(feature = "registration")]
@@ -36,6 +34,20 @@ fn address(value: &str) -> Result<IpAddr> {
 }
 
 impl Config {
+    pub fn validate_addresses(&self, ipv4: bool, ipv6: bool) -> Result<()> {
+        if ipv4 {
+            self.ipv4
+                .parse::<Ipv4Addr>()
+                .context("invalid tunnel IPv4")?;
+        }
+        if ipv6 {
+            self.ipv6
+                .parse::<Ipv6Addr>()
+                .context("invalid tunnel IPv6")?;
+        }
+        Ok(())
+    }
+
     pub fn endpoint(&self, ipv6: bool, port: u16) -> Result<SocketAddr> {
         let ip = if ipv6 {
             IpAddr::V6(self.endpoint_v6.parse().context("invalid endpoint_v6")?)
@@ -47,7 +59,13 @@ impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let data = fs::read_to_string(path)
             .with_context(|| format!("failed to read config from {path}"))?;
-        serde_json::from_str(&data).with_context(|| "failed to parse config JSON")
+        serde_json::from_str(&data).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid configuration JSON at line {}, column {}",
+                e.line(),
+                e.column()
+            )
+        })
     }
 
     pub fn save(&self, path: &str) -> Result<()> {

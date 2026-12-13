@@ -311,6 +311,30 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(response.trim().eq_ignore_ascii_case("y"))
 }
 
+async fn diagnose(
+    path: &str,
+    net: &Network,
+    offline: bool,
+    require_pq: bool,
+) -> Result<serde_json::Value> {
+    let cfg = Config::load(path)?;
+    cfg.validate_addresses(true, true)?;
+    let opts = net.options(&cfg, IP_SNI, require_pq)?;
+    let tls = tls::prepare_tls_material(&cfg)?;
+    let mut result = serde_json::json!({"ok":true,"configuration":"ok","device_key":format!("{:?}",tls.key_type()?),"offline":offline});
+    if !offline {
+        let mut tunnel = Tunnel::connect(&tls, &opts, true).await?;
+        result["key_exchange"] = tunnel.key_exchange().into();
+        result["pin_verified"] = true.into();
+        result["handshake_ms"] = (tunnel.handshake_time().as_millis() as u64).into();
+        result["connect_ip"] = "ok".into();
+        result["udp_pmtu"] = tunnel.path_mtu().into();
+        result["max_ip_datagram"] = tunnel.ip_limit()?.into();
+        tunnel.close().await;
+    }
+    Ok(result)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -398,20 +422,16 @@ async fn main() -> Result<()> {
             cfg.save_new(&output)?;
         }
         Commands::Doctor { net, offline, json } => {
-            let cfg = Config::load(path)?;
-            let opts = net.options(&cfg, IP_SNI, cli.require_pq)?;
-            let tls = tls::prepare_tls_material(&cfg)?;
-            let mut result = serde_json::json!({"configuration":"ok","device_key":format!("{:?}",tls.key_type()?),"offline":offline});
-            if !offline {
-                let mut tunnel = Tunnel::connect(&tls, &opts, true).await?;
-                result["key_exchange"] = tunnel.key_exchange().into();
-                result["pin_verified"] = true.into();
-                result["handshake_ms"] = (tunnel.handshake_time().as_millis() as u64).into();
-                result["connect_ip"] = "ok".into();
-                result["udp_pmtu"] = tunnel.path_mtu().into();
-                result["max_ip_datagram"] = tunnel.ip_limit()?.into();
-                tunnel.close().await;
+            let report = diagnose(path, &net, offline, cli.require_pq).await;
+            if let Err(e) = &report {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok":false,"error":e.to_string(),"offline":offline})
+                    );
+                }
             }
+            let result = report?;
             if json {
                 println!("{result}");
             } else if let Some(fields) = result.as_object() {
@@ -434,6 +454,7 @@ async fn main() -> Result<()> {
         Commands::NativeTun(args) => {
             let cfg = Config::load(path)?;
             let opts = args.net.options(&cfg, IP_SNI, cli.require_pq)?;
+            cfg.validate_addresses(!args.no_tunnel_ipv4, !args.no_tunnel_ipv6)?;
             ensure!(
                 args.no_tunnel_ipv6 || args.mtu >= 1280,
                 "IPv6 requires MTU >= 1280"
@@ -490,6 +511,7 @@ async fn run_tun(cfg: &Config, opts: Options, args: TunArgs) -> Result<()> {
     let mut device = tun::AsyncDevice::new(dev)?;
     let policy = TunnelOptions {
         mtu: usize::from(args.mtu),
+        ipv4: !args.no_tunnel_ipv4,
         ipv6: !args.no_tunnel_ipv6,
         always_reconnect: args.always_reconnect,
         reconnect_delay: args.reconnect_delay,

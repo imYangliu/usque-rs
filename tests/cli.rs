@@ -82,3 +82,79 @@ fn help_matches_the_selected_features() {
     assert_eq!(help.contains("l4-socks"), cfg!(feature = "l4"));
     assert_eq!(help.contains("register"), cfg!(feature = "registration"));
 }
+
+fn fixture() -> serde_json::Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let key = usque_rs::tls::KeyType::P384.generate().unwrap();
+    serde_json::json!({
+        "private_key":STANDARD.encode(key.private_key_to_der_pkcs8().unwrap()),
+        "endpoint_pub_key":String::from_utf8(key.public_key_to_pem().unwrap()).unwrap(),
+        "id":"sample-device", "access_token":"test-marker-never-display",
+        "ipv4":"192.0.2.20", "ipv6":"2001:db8::20",
+        "endpoint_v4":"192.0.2.1", "endpoint_v6":"2001:db8::1",
+        "endpoint_h2_v4":"192.0.2.2", "future_setting":17
+    })
+}
+
+#[test]
+fn doctor_validates_ip_families_and_is_safe_for_json_consumers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.json");
+    let mut cfg = fixture();
+    for valid in [true, false] {
+        if !valid {
+            cfg["ipv6"] = "127.0.0.1".into();
+        }
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        let output = cli()
+            .arg("-c")
+            .arg(&path)
+            .args(["doctor", "--offline", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), valid);
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["ok"], valid);
+        for log in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(log);
+            for key in ["private_key", "access_token", "id"] {
+                assert!(!text.contains(cfg[key].as_str().unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn export_converts_to_sec1_and_never_overwrites() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    let out = dir.path().join("go.json");
+    let cfg = fixture();
+    std::fs::write(&input, cfg.to_string()).unwrap();
+    let export = || {
+        cli()
+            .arg("-c")
+            .arg(&input)
+            .args(["export", "-o"])
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    assert!(export().status.success());
+    let saved = std::fs::read(&out).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(result["future_setting"], 17);
+    assert_eq!(result["endpoint_h2_v4"], cfg["endpoint_h2_v4"]);
+    let der = STANDARD
+        .decode(result["private_key"].as_str().unwrap())
+        .unwrap();
+    let original = STANDARD
+        .decode(cfg["private_key"].as_str().unwrap())
+        .unwrap();
+    let key = boring::pkey::PKey::private_key_from_der(&original).unwrap();
+    assert_eq!(der, key.ec_key().unwrap().private_key_to_der().unwrap());
+    assert!(!export().status.success());
+    assert_eq!(std::fs::read(&out).unwrap(), saved);
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), cfg.to_string());
+}

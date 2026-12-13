@@ -59,8 +59,9 @@ impl Options {
             "connect timeout must be positive"
         );
         ensure!(
-            self.idle_timeout > self.keepalive,
-            "idle timeout must exceed keepalive period"
+            self.idle_timeout.as_millis() > self.keepalive.as_millis()
+                && (self.keepalive.is_zero() || self.keepalive.as_millis() > 0),
+            "idle timeout must exceed keepalive at QUIC millisecond precision"
         );
         Ok(())
     }
@@ -329,4 +330,17 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "{err:#}");
         assert!(start.elapsed() < Duration::from_secs(1));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quic_timeout_precision_and_keepalive_policy_are_explicit() {
+    let mut opts = Options::new("127.0.0.1:443".parse().unwrap(), "test");
+    opts.keepalive = Duration::ZERO;
+    opts.idle_timeout = Duration::from_micros(100);
+    assert!(opts.validate().is_err());
+    opts.idle_timeout = Duration::from_millis(80);
+    assert!(opts.validate().is_ok());
+    opts.keepalive = opts.idle_timeout;
+    assert!(opts.validate().is_err());
 }
