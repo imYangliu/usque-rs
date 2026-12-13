@@ -81,6 +81,10 @@ fn compatibility_flags_parse_before_or_after_the_command() {
         #[cfg(feature = "l4")]
         vec![
             "l4-http-proxy",
+            "--on-connect",
+            "/unused-hook",
+            "--on-disconnect",
+            "/unused-hook",
             "-u",
             "test",
             "-w",

@@ -12,7 +12,7 @@ use usque_rs::{
 };
 
 #[derive(Args)]
-pub(super) struct ProxyArgs {
+struct ProxyArgs {
     #[command(flatten)]
     net: Network,
     #[arg(short, long, default_value = "127.0.0.1")]
@@ -114,13 +114,30 @@ async fn listen(
     Ok((listener, settings))
 }
 
+#[derive(Args)]
+pub(super) struct L4Args {
+    #[command(flatten)]
+    proxy: ProxyArgs,
+    #[command(flatten)]
+    hooks: super::HookArgs,
+}
+
 pub(super) async fn run_proxy(
     cfg: &Config,
-    args: ProxyArgs,
+    input: L4Args,
     mode: Mode,
     require_pq: bool,
 ) -> Result<()> {
+    let args = input.proxy;
     let opts = args.net.options(cfg, L4_SNI, require_pq)?;
+    let label = match mode {
+        Mode::Http => "l4-http-proxy",
+        Mode::Socks => "l4-socks",
+    };
+    let hooks = input
+        .hooks
+        .build(cfg, label, String::new(), true, true)
+        .map(|h| (h, opts.endpoint));
     let dns = if args.local_dns == Some(false) {
         ensure!(
             args.dns.is_empty() && !args.system_dns,
@@ -131,7 +148,8 @@ pub(super) async fn run_proxy(
         local(&args)?
     };
     let client = l4::Client::new(tls::prepare_tls_material(cfg)?, opts)?;
-    let (listener, settings) = listen(args, mode, dns, "L4 TCP only").await?;
+    let (listener, mut settings) = listen(args, mode, dns, "L4 TCP only").await?;
+    settings.stream_hooks = hooks;
     proxy::serve(listener, client, settings, shutdown()).await
 }
 

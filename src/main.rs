@@ -46,7 +46,7 @@ use usque_rs::{
 #[cfg(feature = "l4")]
 mod proxy_cli;
 #[cfg(feature = "l4")]
-use proxy_cli::{run_proxy, ProxyArgs};
+use proxy_cli::{run_proxy, L4Args};
 #[cfg(feature = "l4")]
 use usque_rs::proxy::Mode;
 #[cfg(feature = "registration")]
@@ -111,11 +111,11 @@ enum Commands {
     #[cfg(feature = "l4")]
     /// TCP-only SOCKS5 via HTTP/3 CONNECT (default port 1080).
     #[command(name = "l4-socks")]
-    L4Socks(ProxyArgs),
+    L4Socks(L4Args),
     #[cfg(feature = "l4")]
     /// HTTP and HTTPS proxy via HTTP/3 CONNECT (default port 8000).
     #[command(name = "l4-http-proxy")]
-    L4HttpProxy(ProxyArgs),
+    L4HttpProxy(L4Args),
     #[cfg(feature = "netstack")]
     /// SOCKS5 TCP and UDP over a userspace IP tunnel (default port 1080).
     Socks(proxy_cli::IpProxyArgs),
@@ -219,10 +219,50 @@ struct TunnelArgs {
     /// Interval between counters, zero to disable periodic reports.
     #[arg(long,default_value="30s",value_parser=duration)]
     stats_period: Duration,
+    #[command(flatten)]
+    hooks: HookArgs,
+}
+
+#[derive(Args)]
+struct HookArgs {
+    /// Run this executable on a successful connection, without a shell.
     #[arg(long)]
     on_connect: Option<std::path::PathBuf>,
+    /// Run this executable when a connected session or L4 stream closes.
     #[arg(long)]
     on_disconnect: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", feature = "l4"))]
+impl HookArgs {
+    fn build(
+        self,
+        cfg: &Config,
+        mode: &'static str,
+        interface: String,
+        ipv4: bool,
+        ipv6: bool,
+    ) -> Option<usque_rs::hooks::Hooks> {
+        if self.on_connect.is_none() && self.on_disconnect.is_none() {
+            return None;
+        }
+        Some(usque_rs::hooks::Hooks {
+            mode,
+            interface,
+            connect: self.on_connect,
+            disconnect: self.on_disconnect,
+            ipv4: if ipv4 {
+                cfg.ipv4.clone()
+            } else {
+                String::new()
+            },
+            ipv6: if ipv6 {
+                cfg.ipv6.clone()
+            } else {
+                String::new()
+            },
+        })
+    }
 }
 
 #[cfg(any(target_os = "linux", feature = "netstack"))]
@@ -234,28 +274,19 @@ impl TunnelArgs {
         mode: &'static str,
         interface: String,
     ) -> usque_rs::tunnel::TunnelOptions {
-        use usque_rs::tunnel::{Hooks, TunnelOptions};
+        use usque_rs::tunnel::TunnelOptions;
         TunnelOptions {
             link,
             always_reconnect: self.always_reconnect,
             reconnect_delay: self.reconnect_delay,
             stats_period: self.stats_period,
-            hooks: Some(Hooks {
+            hooks: self.hooks.build(
+                cfg,
                 mode,
-                connect: self.on_connect,
-                disconnect: self.on_disconnect,
                 interface,
-                ipv4: if self.no_tunnel_ipv4 {
-                    String::new()
-                } else {
-                    cfg.ipv4.clone()
-                },
-                ipv6: if self.no_tunnel_ipv6 {
-                    String::new()
-                } else {
-                    cfg.ipv6.clone()
-                },
-            }),
+                !self.no_tunnel_ipv4,
+                !self.no_tunnel_ipv6,
+            ),
         }
     }
 }

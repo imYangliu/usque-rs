@@ -3,6 +3,7 @@ mod backend;
 pub use backend::Backend;
 use backend::Stream;
 mod dns;
+mod events;
 mod http;
 #[cfg(feature = "netstack")]
 mod udp;
@@ -57,6 +58,7 @@ pub struct Settings {
     pub mode: Mode,
     pub auth: Option<Credentials>,
     pub max_connections: usize,
+    pub stream_hooks: Option<(crate::hooks::Hooks, SocketAddr)>,
     pub dns: Dns,
     pub udp_timeout: Duration,
     pub dns_timeout: Duration,
@@ -69,6 +71,7 @@ impl Default for Settings {
             mode: Mode::Socks,
             auth: None,
             max_connections: 256,
+            stream_hooks: None,
             dns: Dns::System,
             udp_timeout: Duration::from_secs(60),
             dns_timeout: Duration::from_secs(2),
@@ -98,6 +101,7 @@ impl Settings {
 #[derive(Clone)]
 struct Dialer {
     client: Backend,
+    events: Option<events::Queue>,
     cfg: Arc<Settings>,
 }
 
@@ -157,7 +161,7 @@ impl Dialer {
     }
     /// Stagger alternate targets, with at most two dials per client. Drop
     /// losing requests before sending data. DNS shares the same deadline.
-    async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
+    async fn dial(&self, host: &str, port: u16) -> io::Result<Stream> {
         let deadline = tokio::time::Instant::now() + self.cfg.connect_timeout;
         tokio::time::timeout_at(deadline, async {
             let addresses = self.resolve(host, port).await?;
@@ -192,18 +196,33 @@ impl Dialer {
             }
         }).await?
     }
+    async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
+        let mut selected = self.dial(host, port).await?;
+        if let Some(queue) = &self.events {
+            selected.observe(queue);
+        }
+        Ok(selected)
+    }
 }
 
 pub async fn serve(
     listener: TcpListener,
     client: impl Into<Backend>,
-    settings: Settings,
+    mut settings: Settings,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     settings.validate(listener.local_addr()?.ip())?;
+    let (events, worker) = match settings.stream_hooks.take() {
+        Some((hooks, endpoint)) => {
+            let (tx, worker) = events::start(hooks, endpoint, settings.max_connections);
+            (Some(tx), Some(worker))
+        }
+        None => (None, None),
+    };
     let cfg = Arc::new(settings);
     let dialer = Dialer {
         client: client.into(),
+        events,
         cfg: cfg.clone(),
     };
     let forward = http::forwarder(dialer.clone());
@@ -234,5 +253,12 @@ pub async fn serve(
         }
     }
     tasks.shutdown().await;
+    drop(forward);
+    drop(dialer);
+    if let Some(worker) = worker {
+        if timeout(Duration::from_secs(5), worker).await.is_err() {
+            log::warn!("timed out draining L4 hooks");
+        }
+    }
     Ok(())
 }

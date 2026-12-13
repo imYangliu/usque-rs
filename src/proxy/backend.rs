@@ -1,5 +1,6 @@
 //! Both proxy front ends use this closed set of MASQUE transports. There
 //! is intentionally no host TCP connector for a target.
+use super::events;
 use crate::l4;
 use std::{
     io,
@@ -32,7 +33,11 @@ impl From<crate::netstack::Stack> for Backend {
 impl Backend {
     pub(super) async fn connect(&self, addr: SocketAddr) -> io::Result<Stream> {
         match self {
-            Self::Direct(client) => client.connect(addr).await.map(Stream::Direct),
+            Self::Direct(client) => client.connect(addr).await.map(|io| Stream::Direct {
+                io,
+                target: addr,
+                guard: None,
+            }),
             #[cfg(feature = "netstack")]
             Self::Tunnel(stack) => stack.connect(addr).await.map(Stream::Tunnel),
         }
@@ -54,7 +59,11 @@ impl Backend {
 }
 
 pub(super) enum Stream {
-    Direct(l4::Stream),
+    Direct {
+        io: l4::Stream,
+        target: SocketAddr,
+        guard: Option<events::Disconnect>,
+    },
     #[cfg(feature = "netstack")]
     Tunnel(crate::netstack::Tcp),
 }
@@ -63,9 +72,17 @@ trait Io: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Io for T {}
 
 impl Stream {
+    pub(super) fn observe(&mut self, queue: &events::Queue) {
+        match self {
+            Self::Direct { target, guard, .. } => *guard = events::connect(queue, *target),
+            #[cfg(feature = "netstack")]
+            Self::Tunnel(_) => {}
+        }
+    }
+
     fn inner(self: Pin<&mut Self>) -> Pin<&mut dyn Io> {
         match self.get_mut() {
-            Self::Direct(stream) => Pin::new(stream),
+            Self::Direct { io, .. } => Pin::new(io),
             #[cfg(feature = "netstack")]
             Self::Tunnel(stream) => Pin::new(stream),
         }

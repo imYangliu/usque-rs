@@ -156,6 +156,7 @@ async fn target_selection_keeps_ipv6_when_a_records_fill_the_budget() -> anyhow:
     for v4 in [None, Some("192.0.2.7".parse()?)] {
         let (stack, _dev) = Stack::new(v4, Some("2001:db8::7".parse()?), 1280)?;
         let dialer = Dialer {
+            events: None,
             client: stack.into(),
             cfg: cfg.clone(),
         };
@@ -215,6 +216,7 @@ async fn a_silent_first_target_does_not_use_the_entire_connection_deadline() -> 
     });
     let peer = Peer::start(true, false).await?;
     let dialer = Dialer {
+        events: None,
         client: Client::new(peer.tls.clone(), peer.options.clone())?.into(),
         cfg: Arc::new(Settings {
             dns,
@@ -233,5 +235,60 @@ async fn a_silent_first_target_does_not_use_the_entire_connection_deadline() -> 
     timeout(Duration::from_secs(1), stream.read_exact(&mut reply)).await??;
     assert_eq!(&reply, b"v6");
     echo.await??;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l4_hooks_run_in_order_only_for_accepted_streams() -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let peer = Peer::start(true, false).await?;
+    let client = Client::new(peer.tls.clone(), peer.options.clone())?;
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("hook with spaces");
+    fs::write(
+        &script,
+        br#"#!/bin/sh
+test -z "$HOME" || exit 1
+printf '%s %s %s\n' "$USQUE_EVENT" "$USQUE_MODE" "$USQUE_TARGET" >> "$0.log"
+"#,
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    let hooks = crate::hooks::Hooks {
+        mode: "l4-socks",
+        connect: Some(script.clone()),
+        disconnect: Some(script.clone()),
+        interface: String::new(),
+        ipv4: "192.0.2.11".into(),
+        ipv6: String::new(),
+    };
+    let bind = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = bind.local_addr()?;
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve(
+        bind,
+        client,
+        Settings {
+            stream_hooks: Some((hooks, peer.options.endpoint)),
+            ..Default::default()
+        },
+        async {
+            let _ = done.await;
+        },
+    ));
+    for (port, code) in [(9, 5), (77, 0)] {
+        let mut sock = TcpStream::connect(addr).await?;
+        sock.write_all(&[5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 20, 0, port])
+            .await?;
+        expect(&mut sock, &[5, 0, 5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        sock.shutdown().await?;
+        timeout(Duration::from_secs(2), sock.read_to_end(&mut Vec::new())).await??;
+    }
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(3), task).await???;
+    assert_eq!(
+        fs::read_to_string(script.with_extension("log"))?,
+        "connect l4-socks 192.0.2.20:77\ndisconnect l4-socks 192.0.2.20:77\n"
+    );
     Ok(())
 }

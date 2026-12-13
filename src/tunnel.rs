@@ -440,50 +440,7 @@ impl Default for TunnelOptions {
     }
 }
 
-pub struct Hooks {
-    pub mode: &'static str,
-    pub connect: Option<std::path::PathBuf>,
-    pub disconnect: Option<std::path::PathBuf>,
-    pub interface: String,
-    pub ipv4: String,
-    pub ipv6: String,
-}
-
-impl Hooks {
-    async fn run(&self, connected: bool, opts: &Options) {
-        let (event, path) = if connected {
-            ("connect", &self.connect)
-        } else {
-            ("disconnect", &self.disconnect)
-        };
-        let Some(path) = path else {
-            return;
-        };
-        // Do not pass through proxy credentials or the enrollment token.
-        let result = timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new(path)
-                .kill_on_drop(true)
-                .stdin(std::process::Stdio::null())
-                .env_clear()
-                .env(
-                    "PATH",
-                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                )
-                .env("USQUE_EVENT", event)
-                .env("USQUE_MODE", self.mode)
-                .env("USQUE_IPV4", &self.ipv4)
-                .env("USQUE_IPV6", &self.ipv6)
-                .env("USQUE_IFACE", &self.interface)
-                .env("USQUE_ENDPOINT", opts.endpoint.to_string())
-                .status(),
-        )
-        .await;
-        if !matches!(result, Ok(Ok(s)) if s.success()) {
-            log::warn!("{event} hook failed or timed out: {result:?}");
-        }
-    }
-}
+pub use crate::hooks::Hooks;
 
 pub async fn maintain(
     dev: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -530,7 +487,7 @@ pub async fn maintain(
                     tunnel.ip_limit()?
                 );
                 if let Some(hooks) = &cfg.hooks {
-                    hooks.run(true, opts).await;
+                    hooks.run(true, opts.endpoint, None).await;
                 }
                 if pending
                     .as_ref()
@@ -546,7 +503,7 @@ pub async fn maintain(
                 tunnel.report();
                 tunnel.close().await;
                 if let Some(hooks) = &cfg.hooks {
-                    hooks.run(false, opts).await;
+                    hooks.run(false, opts.endpoint, None).await;
                 }
                 match end {
                     Ok(()) => return Ok(()),

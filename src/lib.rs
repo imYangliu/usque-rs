@@ -1,6 +1,7 @@
 //! Configuration and packet handling shared by the client and its tests.
 pub mod config;
 mod datagram;
+pub mod hooks;
 pub mod icmp;
 #[cfg(feature = "l4")]
 pub mod l4;
