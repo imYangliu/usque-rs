@@ -25,34 +25,36 @@
 )]
 //! usque-rs - MASQUE (CONNECT-IP) client for Cloudflare WARP.
 
-mod config;
-mod icmp;
-mod packet;
-mod register;
-mod tls;
+#[cfg(target_os = "linux")]
 mod tun_device;
-mod tunnel;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-use std::time::Duration;
+use anyhow::{bail, ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use clap::{Args, Parser, Subcommand};
+use std::{path::Path, time::Duration};
+use usque_rs::{
+    config::Config,
+    register,
+    tls::{self, KeyType},
+    transport::{Options, IP_SNI},
+    tunnel::Tunnel,
+};
 
 #[derive(Parser)]
-#[command(
-    name = "usque-rs",
-    about = "Unofficial Cloudflare WARP MASQUE client in Rust"
-)]
+#[command(name = "usque-rs", version, about = "Unofficial WARP MASQUE client")]
 struct Cli {
-    #[arg(short, long, default_value = "config.json")]
+    #[arg(short, long, global = true, default_value = "config.json")]
     config: String,
-
+    /// Restrict QUIC to the X25519MLKEM768 hybrid group.
+    #[arg(long, global = true)]
+    require_pq: bool,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Register a new client and enroll a device key
+    /// Register a device after accepting the Cloudflare terms.
     Register {
         #[arg(short, long, default_value = "en_US")]
         locale: String,
@@ -62,171 +64,309 @@ enum Commands {
         name: Option<String>,
         #[arg(long)]
         jwt: Option<String>,
-        #[arg(short, long, default_value_t = false)]
+        #[arg(short, long)]
         accept_tos: bool,
+        #[arg(long, value_enum, default_value = "secp256r1")]
+        key_type: KeyType,
     },
-    /// Expose WARP as a native TUN device
+    /// Refresh an existing device. Its key is reused unless -r is given.
+    Enroll {
+        #[arg(short, long)]
+        name: Option<String>,
+        #[arg(short = 'r', long)]
+        regen_key: bool,
+        #[arg(long, value_enum, requires = "regen_key")]
+        key_type: Option<KeyType>,
+    },
+    /// Export a Go-compatible configuration to a new private file.
+    Export {
+        #[arg(short, long)]
+        output: String,
+    },
+    /// Check credentials locally or open and verify a CONNECT-IP session.
+    Doctor {
+        #[command(flatten)]
+        net: Network,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a Linux TUN interface without changing host routes.
     #[command(name = "nativetun")]
-    NativeTun {
-        #[arg(short = 'P', long, default_value_t = 443)]
-        connect_port: u16,
-        #[arg(short = '6', long, default_value_t = false)]
-        ipv6: bool,
-        #[arg(short = 'F', long, default_value_t = false)]
-        no_tunnel_ipv4: bool,
-        #[arg(short = 'S', long, default_value_t = false)]
-        no_tunnel_ipv6: bool,
-        #[arg(short, long, default_value = "consumer-masque.cloudflareclient.com")]
-        sni_address: String,
-        #[arg(short, long, default_value_t = 30)]
-        keepalive_period: u64,
-        #[arg(short, long, default_value_t = 1280)]
-        mtu: u32,
-        #[arg(short = 'I', long, default_value_t = false)]
-        no_iproute2: bool,
-        #[arg(short = 'n', long)]
-        interface_name: Option<String>,
-    },
+    NativeTun(TunArgs),
+    /// Print the client version.
+    Version,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
+fn duration(s: &str) -> Result<Duration, String> {
+    let d = if let Ok(seconds) = s.parse::<u64>() {
+        Duration::from_secs(seconds)
+    } else {
+        humantime::parse_duration(s).map_err(|e| e.to_string())?
+    };
+    if d > Duration::from_secs(86400 * 30) {
+        return Err("duration exceeds 30 days".into());
+    }
+    Ok(d)
+}
 
+#[derive(Args)]
+struct Network {
+    #[arg(short='P',long,default_value_t=443,value_parser=clap::value_parser!(u16).range(1..))]
+    connect_port: u16,
+    /// Use IPv6 for the outer QUIC connection.
+    #[arg(short = '6', long)]
+    ipv6: bool,
+    #[arg(short, long)]
+    sni_address: Option<String>,
+    /// Idle period before sending QUIC PING. Zero disables keepalive.
+    #[arg(short,long,default_value="30s",value_parser=duration)]
+    keepalive_period: Duration,
+    #[arg(long,default_value="90s",value_parser=duration)]
+    idle_timeout: Duration,
+    #[arg(long,default_value="15s",value_parser=duration)]
+    connect_timeout: Duration,
+    /// Maximum UDP payload to probe. Go's -i is a compatibility alias for this cap.
+    #[arg(short='i',long,visible_alias="initial-packet-size",default_value_t=1452,value_parser=clap::value_parser!(u16).range(1350..=16383))]
+    max_udp_payload: u16,
+    /// Use a fixed UDP payload limit.
+    #[arg(long)]
+    no_pmtud: bool,
+}
+
+impl Network {
+    fn options(&self, cfg: &Config, sni: &str, require_pq: bool) -> Result<Options> {
+        let opts = Options {
+            endpoint: cfg.endpoint(self.ipv6, self.connect_port)?,
+            sni: self.sni_address.as_deref().unwrap_or(sni).to_owned(),
+            keepalive: self.keepalive_period,
+            idle_timeout: self.idle_timeout,
+            connect_timeout: self.connect_timeout,
+            max_udp_payload: usize::from(self.max_udp_payload),
+            discover_pmtu: !self.no_pmtud,
+            require_pq,
+        };
+        opts.validate()?;
+        Ok(opts)
+    }
+}
+
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct TunArgs {
+    #[command(flatten)]
+    net: Network,
+    #[arg(short = 'F', long)]
+    no_tunnel_ipv4: bool,
+    #[arg(short = 'S', long)]
+    no_tunnel_ipv6: bool,
+    #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(68..))]
+    mtu: u16,
+    /// Leave link state, addresses and MTU to the operator.
+    #[arg(short = 'I', long)]
+    no_iproute2: bool,
+    #[arg(short = 'n', long)]
+    interface_name: Option<String>,
+    /// Connect immediately and keep retrying even without TUN traffic.
+    #[arg(long)]
+    always_reconnect: bool,
+    #[arg(short='r',long,default_value="1s",value_parser=duration)]
+    reconnect_delay: Duration,
+    /// Interval between counters, zero to disable periodic reports.
+    #[arg(long,default_value="30s",value_parser=duration)]
+    stats_period: Duration,
+    #[arg(long)]
+    persist: bool,
+    #[arg(long)]
+    on_connect: Option<std::path::PathBuf>,
+    #[arg(long)]
+    on_disconnect: Option<std::path::PathBuf>,
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut response = String::new();
+    std::io::stdin().read_line(&mut response)?;
+    Ok(response.trim().eq_ignore_ascii_case("y"))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+    let path = &cli.config;
     match cli.command {
+        Commands::Version => println!("usque-rs {}", env!("CARGO_PKG_VERSION")),
         Commands::Register {
             locale,
             model,
             name,
             jwt,
             accept_tos,
-        } => cmd_register(&cli.config, &locale, &model, name, jwt, accept_tos).await,
-        Commands::NativeTun {
-            connect_port,
-            ipv6,
-            no_tunnel_ipv4,
-            no_tunnel_ipv6,
-            sni_address,
-            keepalive_period,
-            mtu,
-            no_iproute2,
-            interface_name,
+            key_type,
         } => {
-            cmd_nativetun(
-                &cli.config,
-                connect_port,
-                ipv6,
-                no_tunnel_ipv4,
-                no_tunnel_ipv6,
-                &sni_address,
-                Duration::from_secs(keepalive_period),
-                mtu,
-                no_iproute2,
-                interface_name,
+            if Path::new(path).try_exists()? && !confirm("Overwrite the existing configuration?")? {
+                return Ok(());
+            }
+            if !accept_tos
+                && !confirm("Accept https://www.cloudflare.com/application/terms/ to register?")?
+            {
+                bail!("terms not accepted");
+            }
+            let key = key_type.generate()?;
+            let account = register::register(&model, &locale, jwt.as_deref()).await?;
+            let enrolled = register::enroll_key(
+                &account.id,
+                &account.token,
+                &key.public_key_to_der()?,
+                name.as_deref(),
             )
-            .await
+            .await?;
+            let cfg = Config::from_account_data(
+                &enrolled,
+                &account.token,
+                &key.ec_key()?.private_key_to_der()?,
+            )?;
+            tls::prepare_tls_material(&cfg)?;
+            cfg.save(path)?;
+            log::info!("saved device configuration to {path}");
+        }
+        Commands::Enroll {
+            name,
+            regen_key,
+            key_type,
+        } => {
+            let mut old = Config::load(path)?;
+            let key = if regen_key {
+                key_type.unwrap_or(KeyType::P256).generate()?
+            } else {
+                tls::device_key(&old)?
+            };
+            let der = key.ec_key()?.private_key_to_der()?;
+            let recovery = format!("{path}.pending");
+            if regen_key {
+                old.private_key = STANDARD.encode(&der);
+                old.save_new(&recovery)?;
+                log::info!("saved private recovery configuration to {recovery} pending successful enrollment");
+            }
+            let data = register::enroll_key(
+                &old.id,
+                &old.access_token,
+                &key.public_key_to_der()?,
+                name.as_deref(),
+            )
+            .await?;
+            let mut cfg = Config::from_account_data(&data, &old.access_token, &der)?;
+            cfg.extra = old.extra;
+            if cfg.license.is_empty() {
+                cfg.license = old.license;
+            }
+            tls::prepare_tls_material(&cfg)?;
+            cfg.save(path)?;
+            if regen_key {
+                std::fs::remove_file(&recovery)?;
+            }
+            log::info!("refreshed {path}");
+        }
+        Commands::Export { output } => {
+            let mut cfg = Config::load(path)?;
+            let key = tls::device_key(&cfg)?;
+            cfg.private_key = STANDARD.encode(key.ec_key()?.private_key_to_der()?);
+            cfg.save_new(&output)?;
+        }
+        Commands::Doctor { net, offline, json } => {
+            let cfg = Config::load(path)?;
+            let opts = net.options(&cfg, IP_SNI, cli.require_pq)?;
+            let tls = tls::prepare_tls_material(&cfg)?;
+            let mut result = serde_json::json!({"configuration":"ok","device_key":format!("{:?}",tls.key_type()?),"offline":offline});
+            if !offline {
+                let mut tunnel = Tunnel::connect(&tls, &opts, true).await?;
+                result["key_exchange"] = tunnel.key_exchange().into();
+                result["pin_verified"] = true.into();
+                result["handshake_ms"] = (tunnel.handshake_time().as_millis() as u64).into();
+                result["connect_ip"] = "ok".into();
+                result["udp_pmtu"] = tunnel.path_mtu().into();
+                result["max_ip_datagram"] = tunnel.ip_limit()?.into();
+                tunnel.close().await;
+            }
+            if json {
+                println!("{result}");
+            } else if let Some(fields) = result.as_object() {
+                for (k, v) in fields {
+                    println!(
+                        "{k:22} {}",
+                        v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+                    );
+                }
+            }
+        }
+        Commands::NativeTun(args) => {
+            let cfg = Config::load(path)?;
+            let opts = args.net.options(&cfg, IP_SNI, cli.require_pq)?;
+            ensure!(
+                args.no_tunnel_ipv6 || args.mtu >= 1280,
+                "IPv6 requires MTU >= 1280"
+            );
+            ensure!(
+                !args.no_tunnel_ipv4 || !args.no_tunnel_ipv6,
+                "both IP families disabled"
+            );
+            #[cfg(target_os = "linux")]
+            run_tun(&cfg, opts, args).await?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = opts;
+                bail!("nativetun requires Linux");
+            }
         }
     }
-}
-
-async fn cmd_register(
-    config_path: &str,
-    locale: &str,
-    model: &str,
-    device_name: Option<String>,
-    jwt: Option<String>,
-    accept_tos: bool,
-) -> Result<()> {
-    if let Ok(existing) = config::Config::load(config_path) {
-        let _ = existing;
-        eprint!("Config already exists. Overwrite? (y/n): ");
-        let mut response = String::new();
-        std::io::stdin().read_line(&mut response)?;
-        if response.trim() != "y" {
-            log::info!("Aborted.");
-            return Ok(());
-        }
-    }
-
-    if !accept_tos {
-        eprintln!(
-            "You must accept the Terms of Service \
-             (https://www.cloudflare.com/application/terms/) to register."
-        );
-        eprint!("Do you agree? (y/n): ");
-        let mut response = String::new();
-        std::io::stdin().read_line(&mut response)?;
-        if response.trim() != "y" {
-            anyhow::bail!("User did not accept TOS");
-        }
-    }
-
-    log::info!("Registering with locale={locale} model={model}");
-    let account_data = register::register(model, locale, jwt.as_deref()).await?;
-    log::info!("Registration successful, enrolling device key...");
-
-    let (priv_key_der, pub_key_der) = register::generate_ec_keypair()?;
-    let updated = register::enroll_key(&account_data, &pub_key_der, device_name.as_deref()).await?;
-
-    let cfg = config::Config::from_account_data(&updated, &account_data.token, &priv_key_der);
-    cfg.save(config_path)?;
-    log::info!("Config saved to {config_path}");
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_nativetun(
-    config_path: &str,
-    connect_port: u16,
-    use_ipv6: bool,
-    no_tunnel_ipv4: bool,
-    no_tunnel_ipv6: bool,
-    sni: &str,
-    keepalive_period: Duration,
-    mtu: u32,
-    no_iproute2: bool,
-    interface_name: Option<String>,
-) -> Result<()> {
-    let cfg = config::Config::load(config_path)?;
-    eprintln!("Config loaded from {config_path}");
-
-    let endpoint_ip: std::net::IpAddr = if use_ipv6 {
-        cfg.endpoint_v6.parse()?
-    } else {
-        cfg.endpoint_v4.parse()?
-    };
-    let endpoint = std::net::SocketAddr::new(endpoint_ip, connect_port);
-
-    let tun_cfg = tun_device::TunConfig {
-        name: interface_name,
-        mtu,
-        ipv4: if no_tunnel_ipv4 {
-            None
-        } else {
-            Some(cfg.ipv4.clone())
-        },
-        ipv6: if no_tunnel_ipv6 {
-            None
-        } else {
-            Some(cfg.ipv6.clone())
-        },
-        setup_addresses: !no_iproute2,
-    };
-    let tun_dev = tun_device::create_tun(&tun_cfg)?;
-
-    if no_iproute2 {
-        eprintln!("Skipping address setup (--no-iproute2)");
-    } else {
-        tun_device::configure_tun(&tun_cfg, &tun_dev).await?;
+#[cfg(target_os = "linux")]
+async fn shutdown() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("register SIGTERM");
+    tokio::select! {
+        _=term.recv()=>{},
+        _=tokio::signal::ctrl_c()=>{},
     }
-
-    let tunnel_cfg = tunnel::TunnelConfig {
-        endpoint,
-        sni: sni.to_string(),
-        keepalive_period,
-        mtu,
+}
+#[cfg(target_os = "linux")]
+async fn run_tun(cfg: &Config, opts: Options, args: TunArgs) -> Result<()> {
+    use anyhow::Context;
+    use tun::AbstractDevice;
+    use usque_rs::tunnel::{self, Hooks, TunnelOptions};
+    let tls = tls::prepare_tls_material(cfg)?;
+    let settings = tun_device::TunConfig {
+        mtu: u32::from(args.mtu),
+        name: args.interface_name,
+        ipv4: (!args.no_tunnel_ipv4).then(|| cfg.ipv4.clone()),
+        ipv6: (!args.no_tunnel_ipv6).then(|| cfg.ipv6.clone()),
     };
-
-    tunnel::maintain_tunnel(&cfg, &tunnel_cfg, tun_dev).await
+    let mut dev = tun_device::create_tun(&settings)?;
+    let interface = dev.tun_name().context("get TUN name")?;
+    if !args.no_iproute2 {
+        tun_device::configure_tun(&settings, &dev).await?;
+    }
+    if args.persist {
+        dev.persist()?;
+    }
+    let mut device = tun::AsyncDevice::new(dev)?;
+    let policy = TunnelOptions {
+        mtu: usize::from(args.mtu),
+        ipv6: !args.no_tunnel_ipv6,
+        always_reconnect: args.always_reconnect,
+        reconnect_delay: args.reconnect_delay,
+        stats_period: args.stats_period,
+        hooks: Some(Hooks {
+            connect: args.on_connect,
+            disconnect: args.on_disconnect,
+            interface,
+            ipv4: cfg.ipv4.clone(),
+            ipv6: cfg.ipv6.clone(),
+        }),
+    };
+    tunnel::maintain(&mut device, &tls, &opts, &policy, shutdown()).await
 }

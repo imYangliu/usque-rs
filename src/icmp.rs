@@ -26,7 +26,11 @@ fn compose_icmpv4_too_large(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     }
 
     // ICMP payload: original IP header + first 8 bytes of original payload
-    let icmp_payload_len = (IPV4_HEADER_LEN + 8).min(original.len());
+    let header_len = usize::from(original[0] & 15) * 4;
+    if !(IPV4_HEADER_LEN..=original.len()).contains(&header_len) {
+        return None;
+    }
+    let icmp_payload_len = (header_len + 8).min(original.len());
     let icmp_data = &original[..icmp_payload_len];
 
     let total_len = IPV4_HEADER_LEN + ICMP_HEADER_LEN + icmp_data.len();

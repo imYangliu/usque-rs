@@ -6,8 +6,6 @@ pub struct TunConfig {
     pub mtu: u32,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
-    #[allow(dead_code)]
-    pub setup_addresses: bool,
 }
 
 pub fn create_tun(cfg: &TunConfig) -> Result<tun::Device> {
@@ -16,6 +14,16 @@ pub fn create_tun(cfg: &TunConfig) -> Result<tun::Device> {
     tun_cfg.layer(tun::Layer::L3);
 
     if let Some(ref name) = cfg.name {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name.len() < 16
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "invalid Linux TUN name"
+        );
         tun_cfg.tun_name(name);
     }
 
@@ -67,6 +75,7 @@ pub async fn configure_tun(cfg: &TunConfig, dev: &tun::Device) -> Result<()> {
         handle
             .address()
             .add(link_index, std::net::IpAddr::V4(addr), 32)
+            .replace()
             .execute()
             .await
             .context("failed to add IPv4 address")?;
@@ -78,6 +87,7 @@ pub async fn configure_tun(cfg: &TunConfig, dev: &tun::Device) -> Result<()> {
         handle
             .address()
             .add(link_index, std::net::IpAddr::V6(addr), 128)
+            .replace()
             .execute()
             .await
             .context("failed to add IPv6 address")?;

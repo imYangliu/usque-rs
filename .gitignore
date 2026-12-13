@@ -24,3 +24,7 @@ target
 .vscode/
 config.json
 *.tar.gz
+
+# Private device configurations and key rotation recovery
+config*.json
+*.pending

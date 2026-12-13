@@ -11,83 +11,68 @@ pub enum PacketError {
     UnknownVersion(u8),
     #[error("packet too short for IPv{version} header (got {len} bytes)")]
     TooShort { version: u8, len: usize },
+    #[error("inconsistent IP length fields")]
+    InvalidLength,
     #[error("TTL/hop limit too small: {0}")]
     TtlExpired(u8),
 }
 
-#[inline]
-pub fn ip_version(buf: &[u8]) -> u8 {
-    buf[0] >> 4
-}
-
-/// Validate an IP packet and decrement TTL/Hop Limit in-place.
-/// Returns the IP version (4 or 6) on success.
-pub fn prepare_outgoing(buf: &mut [u8]) -> Result<u8, PacketError> {
-    if buf.is_empty() {
-        return Err(PacketError::Empty);
-    }
-
-    match ip_version(buf) {
-        4 => {
-            if buf.len() < IPV4_HEADER_LEN {
-                return Err(PacketError::TooShort {
-                    version: 4,
-                    len: buf.len(),
-                });
-            }
-            let ttl = buf[8];
-            if ttl <= 1 {
-                return Err(PacketError::TtlExpired(ttl));
-            }
-            buf[8] -= 1;
-            let checksum = calculate_ipv4_checksum(&buf[..IPV4_HEADER_LEN]);
-            buf[10..12].copy_from_slice(&checksum.to_be_bytes());
-            Ok(4)
-        }
-        6 => {
-            if buf.len() < IPV6_HEADER_LEN {
-                return Err(PacketError::TooShort {
-                    version: 6,
-                    len: buf.len(),
-                });
-            }
-            let hop_limit = buf[7];
-            if hop_limit <= 1 {
-                return Err(PacketError::TtlExpired(hop_limit));
-            }
-            buf[7] -= 1;
-            Ok(6)
-        }
-        v => Err(PacketError::UnknownVersion(v)),
-    }
-}
-
-/// Validate an incoming IP packet (basic checks only).
+/// Validate framing before touching the packet. A TUN read and a CONNECT-IP
+/// datagram both carry exactly one IP packet, with no trailing padding.
 pub fn validate_incoming(buf: &[u8]) -> Result<u8, PacketError> {
-    if buf.is_empty() {
-        return Err(PacketError::Empty);
+    let version = buf.first().ok_or(PacketError::Empty)? >> 4;
+    let min_len = match version {
+        4 => IPV4_HEADER_LEN,
+        6 => IPV6_HEADER_LEN,
+        v => return Err(PacketError::UnknownVersion(v)),
+    };
+    if buf.len() < min_len {
+        return Err(PacketError::TooShort {
+            version,
+            len: buf.len(),
+        });
     }
-    match ip_version(buf) {
-        4 => {
-            if buf.len() < IPV4_HEADER_LEN {
-                return Err(PacketError::TooShort {
-                    version: 4,
-                    len: buf.len(),
-                });
-            }
-            Ok(4)
+    let declared = if version == 4 {
+        let ihl = usize::from(buf[0] & 15) * 4;
+        if !(IPV4_HEADER_LEN..=buf.len()).contains(&ihl) {
+            return Err(PacketError::InvalidLength);
         }
-        6 => {
-            if buf.len() < IPV6_HEADER_LEN {
-                return Err(PacketError::TooShort {
-                    version: 6,
-                    len: buf.len(),
-                });
-            }
-            Ok(6)
-        }
-        v => Err(PacketError::UnknownVersion(v)),
+        usize::from(u16::from_be_bytes([buf[2], buf[3]]))
+    } else {
+        IPV6_HEADER_LEN + usize::from(u16::from_be_bytes([buf[4], buf[5]]))
+    };
+    if declared != buf.len() {
+        return Err(PacketError::InvalidLength);
     }
+    Ok(version)
+}
+
+/// Decrement the hop count once, immediately before encapsulating.
+pub fn prepare_outgoing(buf: &mut [u8]) -> Result<u8, PacketError> {
+    let version = validate_incoming(buf)?;
+    let ttl = if version == 4 { 8 } else { 7 };
+    if buf[ttl] <= 1 {
+        return Err(PacketError::TtlExpired(buf[ttl]));
+    }
+    buf[ttl] -= 1;
+    if version == 4 {
+        // The kernel supplies a checksummed header. RFC 1624 reduces the
+        // update of the TTL/protocol word to adding 0x100 with end-around
+        // carry. Recompute if the TUN implementation supplied a zero field.
+        let old = u16::from_be_bytes([buf[10], buf[11]]);
+        let checksum = if old == 0 {
+            calculate_ipv4_checksum(buf)
+        } else {
+            let updated = u32::from(old) + 0x100;
+            if updated >= 0xffff {
+                (updated - 0xffff) as u16
+            } else {
+                updated as u16
+            }
+        };
+        buf[10..12].copy_from_slice(&checksum.to_be_bytes());
+    }
+    Ok(version)
 }
 
 /// Calculate IPv4 header checksum (RFC 791).
@@ -148,8 +133,7 @@ mod tests {
 
     #[test]
     fn test_prepare_outgoing_ipv4() {
-        let mut pkt = vec![0u8; 20];
-        pkt[0] = 0x45;
+        let mut pkt = make_ipv4(20);
         pkt[8] = 64;
         assert!(prepare_outgoing(&mut pkt).is_ok());
         assert_eq!(pkt[8], 63);
@@ -166,8 +150,7 @@ mod tests {
 
     #[test]
     fn test_ttl_expired() {
-        let mut pkt = vec![0u8; 20];
-        pkt[0] = 0x45;
+        let mut pkt = make_ipv4(20);
         pkt[8] = 1;
         assert!(matches!(
             prepare_outgoing(&mut pkt),
@@ -177,8 +160,7 @@ mod tests {
 
     #[test]
     fn test_ttl_zero() {
-        let mut pkt = vec![0u8; 20];
-        pkt[0] = 0x45;
+        let mut pkt = make_ipv4(20);
         pkt[8] = 0;
         assert!(matches!(
             prepare_outgoing(&mut pkt),

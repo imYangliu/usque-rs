@@ -1,0 +1,179 @@
+//! A real loopback QUIC + H3 peer. Tests do not depend on a TUN device,
+//! elevated privileges, an external account or a running proxy.
+use crate::{
+    config::Config,
+    tls::{client_certificate, prepare_tls_material, KeyType, TlsMaterial},
+    transport::Options,
+};
+use anyhow::Result;
+use base64::Engine;
+use boring::ssl::{SslContextBuilder, SslMethod};
+use quiche::h3::{self, NameValue};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+
+pub(crate) struct Peer {
+    pub tls: TlsMaterial,
+    pub options: Options,
+    pub requests: tokio::sync::mpsc::UnboundedReceiver<Vec<h3::Header>>,
+    server: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Peer {
+    pub async fn start(valid_pin: bool, datagrams: bool) -> Result<Self> {
+        let key = KeyType::P256.generate()?;
+        let cert = client_certificate(&key)?;
+        let mut ctx = SslContextBuilder::new(SslMethod::tls())?;
+        ctx.set_certificate(&cert)?;
+        ctx.set_private_key(&key)?;
+        let mut config =
+            quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ctx)?;
+        config.set_application_protos(h3::APPLICATION_PROTOCOL)?;
+        config.set_initial_max_data(4_000_000);
+        config.set_initial_max_stream_data_bidi_remote(100000);
+        config.set_initial_max_stream_data_uni(100000);
+        config.set_initial_max_streams_bidi(100);
+        config.set_initial_max_streams_uni(100);
+        config.set_max_send_udp_payload_size(1452);
+        config.enable_dgram(datagrams, 64, 64);
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let local = socket.local_addr()?;
+        let device = KeyType::P384.generate()?;
+        let pin = if valid_pin { &key } else { &device };
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "private_key":base64::engine::general_purpose::STANDARD.encode(device.private_key_to_der()?),
+            "endpoint_pub_key":String::from_utf8(pin.public_key_to_pem()?)?,
+            "endpoint_v4":"127.0.0.1","endpoint_v6":"::1","ipv4":"","ipv6":"","id":"","access_token":""
+        }))?;
+        let tls = prepare_tls_material(&cfg)?;
+        let options = Options {
+            connect_timeout: Duration::from_secs(2),
+            ..Options::new(local, "localhost")
+        };
+        let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
+        let run = async move {
+            let mut recv = vec![0; 65535];
+            let mut out = vec![0; 1452];
+            let mut http = None;
+            let mut headers = std::collections::HashMap::new();
+            let mut http_origins = std::collections::HashMap::<u64, Vec<u8>>::new();
+            let mut responses =
+                std::collections::HashMap::<u64, (std::collections::VecDeque<u8>, bool)>::new();
+            let (_, remote) = socket.peek_from(&mut recv).await?;
+            let mut conn = quiche::accept(
+                &quiche::ConnectionId::from_ref(&[9; 20]),
+                None,
+                local,
+                remote,
+                &mut config,
+            )?;
+            loop {
+                let delay = conn.timeout().unwrap_or(Duration::from_secs(10));
+                tokio::select! {
+                    r=socket.recv_from(&mut recv)=>{
+                        let (n,from)=r?;
+                        conn.recv(&mut recv[..n],quiche::RecvInfo{from,to:local})?;
+                    }
+                    ()=tokio::time::sleep(delay)=>conn.on_timeout(),
+                }
+                if conn.is_established() && http.is_none() {
+                    let mut settings = h3::Config::new()?;
+                    settings.enable_extended_connect(true);
+                    http = Some(h3::Connection::with_transport(&mut conn, &settings)?);
+                }
+                if let Some(h3) = &mut http {
+                    loop {
+                        match h3.poll(&mut conn) {
+                            Ok((id, h3::Event::Headers { list, .. })) => {
+                                let refused = list.iter().any(|h| {
+                                    h.name() == b":authority" && h.value().ends_with(b":9")
+                                });
+                                if list.iter().any(|h| {
+                                    h.name() == b":authority" && h.value().ends_with(b":80")
+                                }) {
+                                    http_origins.insert(id, Vec::new());
+                                }
+                                tx.send(list).unwrap();
+                                headers.insert(id, refused);
+                            }
+                            Ok((id, h3::Event::Data)) => {
+                                while let Ok(n) = h3.recv_body(&mut conn, id, &mut recv[..4096]) {
+                                    let (data, fin) = responses.entry(id).or_default();
+                                    if let Some(req) = http_origins.get_mut(&id) {
+                                        req.extend_from_slice(&recv[..n]);
+                                        if req.ends_with(b"\r\n\r\n") {
+                                            data.extend(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: X-Response-Hop\r\nX-Response-Hop: test\r\n\r\n",req.len()).bytes());
+                                            data.extend(req.iter());
+                                            *fin = true;
+                                        }
+                                    } else {
+                                        data.extend(&recv[..n]);
+                                    }
+                                }
+                            }
+                            Ok((id, h3::Event::Finished)) => {
+                                responses.entry(id).or_default().1 = true;
+                            }
+                            Ok(_) => {}
+                            Err(h3::Error::Done) => break,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    headers.retain(|&id, refused| {
+                        let status = if *refused { b"403" } else { b"200" };
+                        matches!(
+                            h3.send_response(
+                                &mut conn,
+                                id,
+                                &[h3::Header::new(b":status", status)],
+                                *refused
+                            ),
+                            Err(h3::Error::Done | h3::Error::StreamBlocked)
+                        )
+                    });
+                    responses.retain(|&id, (data, fin)| {
+                        if headers.contains_key(&id) || data.is_empty() && !*fin {
+                            return true;
+                        }
+                        match h3.send_body(&mut conn, id, data.make_contiguous(), *fin) {
+                            Ok(n) => {
+                                data.drain(..n);
+                                !*fin || !data.is_empty()
+                            }
+                            Err(h3::Error::Done | h3::Error::StreamBlocked) => true,
+                            Err(_) => false,
+                        }
+                    });
+                    while let Ok(frame) = conn.dgram_recv_buf() {
+                        conn.dgram_send_buf(frame)?;
+                    }
+                }
+                while let Ok((n, info)) = conn.send(&mut out) {
+                    socket.send_to(&out[..n], info.to).await?;
+                }
+                if conn.is_closed() || conn.is_draining() {
+                    return Ok(());
+                }
+            }
+        };
+        let server = tokio::spawn(async {
+            let result = run.await;
+            if let Err(e) = &result {
+                eprintln!("test QUIC peer: {e:?}");
+            }
+            result
+        });
+        Ok(Self {
+            tls,
+            options,
+            requests,
+            server,
+        })
+    }
+}

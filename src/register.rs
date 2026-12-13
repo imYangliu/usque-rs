@@ -1,9 +1,8 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use p256::ecdsa::SigningKey;
-use p256::pkcs8::EncodePrivateKey;
-use ring::rand::SecureRandom;
+use boring::rand::rand_bytes;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 const API_URL: &str = "https://api.cloudflareclient.com";
 const API_VERSION: &str = "v0a4471";
@@ -33,7 +32,7 @@ struct DeviceUpdate {
     name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct AccountData {
     pub id: String,
     #[serde(default)]
@@ -42,67 +41,83 @@ pub struct AccountData {
     pub config: WarpConfig,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct Account {
     #[allow(dead_code)]
     pub id: String,
     pub license: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct WarpConfig {
     pub peers: Vec<Peer>,
     pub interface: Interface,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct Peer {
     pub public_key: String,
     pub endpoint: Endpoint,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct Endpoint {
     pub v4: String,
     pub v6: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct Interface {
     pub addresses: Addresses,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct Addresses {
     pub v4: String,
     pub v6: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ApiError {
-    pub errors: Vec<ErrorInfo>,
+impl DeviceUpdate {
+    fn new(public_key: &[u8], name: Option<&str>) -> Self {
+        // The API expects the MASQUE label even when the SPKI contains P-384.
+        Self {
+            key: base64::engine::general_purpose::STANDARD.encode(public_key),
+            key_type: "secp256r1".into(),
+            tunnel_type: "masque".into(),
+            name: name.map(str::to_owned),
+        }
+    }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ErrorInfo {
-    #[allow(dead_code)]
-    pub code: i64,
-    pub message: String,
+async fn response(response: reqwest::Response) -> Result<AccountData> {
+    let status = response.status();
+    if !status.is_success() {
+        // API errors can echo device data. Never append the raw body.
+        let code = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v["errors"][0]["code"].as_i64());
+        if let Some(code) = code {
+            bail!("WARP API returned {status}, code {code}");
+        }
+        bail!("WARP API returned {status}");
+    }
+    response
+        .json()
+        .await
+        .context("invalid WARP account response")
 }
 
 fn random_wg_pubkey() -> Result<String> {
     let mut key = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut key)
-        .map_err(|_| anyhow::anyhow!("RNG failure"))?;
+    rand_bytes(&mut key)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(key))
 }
 
 fn random_android_serial() -> Result<String> {
     let mut serial = [0u8; 8];
-    ring::rand::SystemRandom::new()
-        .fill(&mut serial)
-        .map_err(|_| anyhow::anyhow!("RNG failure"))?;
+    rand_bytes(&mut serial)?;
     Ok(hex::encode(serial))
 }
 
@@ -127,6 +142,8 @@ fn build_client() -> Result<reqwest::Client> {
     headers.insert("Connection", HeaderValue::from_static("Keep-Alive"));
 
     reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()
         .context("failed to build HTTP client")
@@ -157,82 +174,52 @@ pub async fn register(model: &str, locale: &str, jwt: Option<&str>) -> Result<Ac
     }
 
     let resp = req.send().await.context("registration request failed")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("registration failed: {status} - {body}");
-    }
-
-    resp.json::<AccountData>()
-        .await
-        .context("failed to parse registration response")
-}
-
-pub fn generate_ec_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
-    let signing_key = SigningKey::random(&mut rand::thread_rng());
-
-    let priv_key_der = signing_key
-        .to_pkcs8_der()
-        .context("failed to encode private key to DER")?;
-
-    let pub_key_der = signing_key.verifying_key().to_encoded_point(false);
-    let pub_key_bytes = pub_key_der.as_bytes();
-
-    let spki = der::asn1::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
-    let curve_oid = der::asn1::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-
-    use der::Encode;
-    let algorithm = pkcs8::AlgorithmIdentifierRef {
-        oid: spki,
-        parameters: Some(der::asn1::AnyRef::from(&curve_oid)),
-    };
-    let spki_doc = pkcs8::SubjectPublicKeyInfoRef {
-        algorithm,
-        subject_public_key: der::asn1::BitStringRef::from_bytes(pub_key_bytes)
-            .context("failed to create bit string")?,
-    };
-    let pub_key_spki = spki_doc
-        .to_der()
-        .context("failed to encode public key to DER")?;
-
-    Ok((priv_key_der.as_bytes().to_vec(), pub_key_spki))
+    response(resp).await
 }
 
 pub async fn enroll_key(
-    account: &AccountData,
-    pub_key_der: &[u8],
+    id: &str,
+    token: &str,
+    public_key: &[u8],
     device_name: Option<&str>,
 ) -> Result<AccountData> {
+    anyhow::ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid device id"
+    );
+    anyhow::ensure!(!token.is_empty(), "missing access token");
     let client = build_client()?;
-    let pub_key_b64 = base64::engine::general_purpose::STANDARD.encode(pub_key_der);
-
-    let update = DeviceUpdate {
-        key: pub_key_b64,
-        key_type: "secp256r1".to_string(),
-        tunnel_type: "masque".to_string(),
-        name: device_name.map(String::from),
-    };
-
-    let url = format!("{API_URL}/{API_VERSION}/reg/{}", account.id);
+    let update = DeviceUpdate::new(public_key, device_name);
     let resp = client
-        .patch(&url)
-        .header("Authorization", format!("Bearer {}", account.token))
+        .patch(format!("{API_URL}/{API_VERSION}/reg/{id}"))
+        .bearer_auth(token)
         .json(&update)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("enrollment request failed")?;
+    let account = response(resp).await?;
+    anyhow::ensure!(account.id == id, "enrollment returned a different device");
+    Ok(account)
+}
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if let Ok(api_err) = serde_json::from_str::<ApiError>(&body) {
-            let msgs: Vec<_> = api_err.errors.iter().map(|e| e.message.as_str()).collect();
-            bail!("enrollment failed: {status} - {}", msgs.join("; "));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn enrollment_uses_the_masque_key_label_for_both_curves() {
+        for kind in [crate::tls::KeyType::P256, crate::tls::KeyType::P384] {
+            let key = kind.generate().unwrap();
+            let update = DeviceUpdate::new(&key.public_key_to_der().unwrap(), None);
+            let json = serde_json::to_value(&update).unwrap();
+            assert_eq!(json["key_type"], "secp256r1");
+            assert_eq!(json["tunnel_type"], "masque");
+            assert!(json.get("name").is_none());
+            let encoded = base64::engine::general_purpose::STANDARD
+                .decode(json["key"].as_str().unwrap())
+                .unwrap();
+            let pubkey = boring::pkey::PKey::public_key_from_der(&encoded).unwrap();
+            assert!(pubkey.public_eq(&key));
         }
-        bail!("enrollment failed: {status} - {body}");
     }
-
-    resp.json::<AccountData>()
-        .await
-        .context("failed to parse enrollment response")
 }
