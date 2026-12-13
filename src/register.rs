@@ -1,6 +1,10 @@
+//! WARP registration and device enrollment. Only tests can point the API
+//! at a different host. Never forward credentials on an HTTP redirect.
+mod device;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use boring::rand::rand_bytes;
+pub use device::{Enrollment, NewDevice};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -36,15 +40,20 @@ struct DeviceUpdate {
 pub struct AccountData {
     pub id: String,
     #[serde(default)]
-    pub token: String,
     pub account: Account,
     pub config: WarpConfig,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
+struct Registered {
+    id: String,
+    token: String,
+    #[serde(default)]
+    account: Account,
+}
+
+#[derive(Deserialize, Clone, Default)]
 pub struct Account {
-    #[allow(dead_code)]
-    pub id: String,
     pub license: Option<String>,
 }
 
@@ -84,12 +93,12 @@ impl DeviceUpdate {
             key: base64::engine::general_purpose::STANDARD.encode(public_key),
             key_type: "secp256r1".into(),
             tunnel_type: "masque".into(),
-            name: name.map(str::to_owned),
+            name: name.filter(|s| !s.is_empty()).map(str::to_owned),
         }
     }
 }
 
-async fn response(response: reqwest::Response) -> Result<AccountData> {
+async fn response<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
         // API errors can echo device data. Never append the raw body.
@@ -106,7 +115,7 @@ async fn response(response: reqwest::Response) -> Result<AccountData> {
     response
         .json()
         .await
-        .context("invalid WARP account response")
+        .map_err(|_| anyhow::anyhow!("invalid WARP account response"))
 }
 
 fn random_wg_pubkey() -> Result<String> {
@@ -127,7 +136,7 @@ fn cf_time_string() -> String {
         .to_string()
 }
 
-fn build_client() -> Result<reqwest::Client> {
+fn http_client() -> reqwest::ClientBuilder {
     use reqwest::header::{HeaderMap, HeaderValue};
     let mut headers = HeaderMap::new();
     headers.insert("User-Agent", HeaderValue::from_static(DEFAULT_USER_AGENT));
@@ -145,62 +154,78 @@ fn build_client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
-        .build()
-        .context("failed to build HTTP client")
 }
 
-pub async fn register(model: &str, locale: &str, jwt: Option<&str>) -> Result<AccountData> {
-    let client = build_client()?;
-    let wg_key = random_wg_pubkey()?;
-    let serial = random_android_serial()?;
+pub struct Api {
+    client: reqwest::Client,
+    endpoint: String,
+}
 
-    let reg = Registration {
-        key: wg_key,
-        install_id: String::new(),
-        fcm_token: String::new(),
-        tos: cf_time_string(),
-        model: model.to_string(),
-        serial_number: serial,
-        os_version: String::new(),
-        key_type: "curve25519".to_string(),
-        tunnel_type: "wireguard".to_string(),
-        locale: locale.to_string(),
-    };
-
-    let url = format!("{API_URL}/{API_VERSION}/reg");
-    let mut req = client.post(&url).json(&reg);
-    if let Some(jwt) = jwt {
-        req = req.header("CF-Access-Jwt-Assertion", jwt);
+impl Api {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: http_client()
+                .build()
+                .context("failed to build HTTP client")?,
+            endpoint: format!("{API_URL}/{API_VERSION}/reg"),
+        })
     }
 
-    let resp = req.send().await.context("registration request failed")?;
-    response(resp).await
-}
+    async fn register(&self, model: &str, locale: &str, jwt: Option<&str>) -> Result<Registered> {
+        let wg_key = random_wg_pubkey()?;
+        let serial = random_android_serial()?;
 
-pub async fn enroll_key(
-    id: &str,
-    token: &str,
-    public_key: &[u8],
-    device_name: Option<&str>,
-) -> Result<AccountData> {
-    anyhow::ensure!(
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-        "invalid device id"
-    );
-    anyhow::ensure!(!token.is_empty(), "missing access token");
-    let client = build_client()?;
-    let update = DeviceUpdate::new(public_key, device_name);
-    let resp = client
-        .patch(format!("{API_URL}/{API_VERSION}/reg/{id}"))
-        .bearer_auth(token)
-        .json(&update)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("enrollment request failed")?;
-    let account = response(resp).await?;
-    anyhow::ensure!(account.id == id, "enrollment returned a different device");
-    Ok(account)
+        let reg = Registration {
+            key: wg_key,
+            install_id: String::new(),
+            fcm_token: String::new(),
+            tos: cf_time_string(),
+            model: model.to_string(),
+            serial_number: serial,
+            os_version: String::new(),
+            key_type: "curve25519".to_string(),
+            tunnel_type: "wireguard".to_string(),
+            locale: locale.to_string(),
+        };
+
+        let mut req = self.client.post(&self.endpoint).json(&reg);
+        if let Some(jwt) = jwt {
+            let mut value =
+                reqwest::header::HeaderValue::from_str(jwt).context("invalid JWT header")?;
+            value.set_sensitive(true);
+            req = req.header("CF-Access-Jwt-Assertion", value);
+        }
+
+        let resp = req.send().await.context("registration request failed")?;
+        response(resp).await
+    }
+
+    async fn enroll_key(
+        &self,
+        id: &str,
+        token: &str,
+        public_key: &[u8],
+        device_name: Option<&str>,
+    ) -> Result<AccountData> {
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid device id"
+        );
+        anyhow::ensure!(!token.is_empty(), "missing access token");
+        let update = DeviceUpdate::new(public_key, device_name);
+        let resp = self
+            .client
+            .patch(format!("{}/{id}", self.endpoint))
+            .bearer_auth(token)
+            .json(&update)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("enrollment request failed")?;
+        let account: AccountData = response(resp).await?;
+        anyhow::ensure!(account.id == id, "enrollment returned a different device");
+        Ok(account)
+    }
 }
 
 #[cfg(test)]
@@ -223,3 +248,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod api_tests;

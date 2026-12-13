@@ -1,7 +1,7 @@
 use super::{duration, shutdown, Network};
 use anyhow::{ensure, Context, Result};
 use clap::Args;
-use std::{io::Read, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 use usque_rs::{
     config::Config,
@@ -66,13 +66,7 @@ async fn listen(
 ) -> Result<(TcpListener, Settings)> {
     let auth = if let Some(user) = args.username {
         let pass = if let Some(path) = args.password_file {
-            let mut text = String::new();
-            std::fs::File::open(path)
-                .context("open password file")?
-                .take(258)
-                .read_to_string(&mut text)?;
-            ensure!(text.len() < 258, "password file too large");
-            text.trim_end_matches(['\n', '\r']).to_owned()
+            super::read_secret(&path, 255).context("read password file")?
         } else {
             args.password
                 .context("supply --password-file or --password with --username")?

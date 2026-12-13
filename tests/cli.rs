@@ -229,3 +229,34 @@ fn doctor_rejects_unusable_addresses_offline() {
         assert_eq!(result["ok"], false);
     }
 }
+
+#[cfg(feature = "registration")]
+#[test]
+fn interrupted_registration_has_an_explicit_local_recovery_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let absent = cli()
+        .arg("-c")
+        .arg(&path)
+        .args(["enroll", "--resume"])
+        .output()
+        .unwrap();
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&absent.stderr).contains(".pending"));
+    let conflict = cli()
+        .arg("-c")
+        .arg(&path)
+        .args(["enroll", "--resume", "--regen-key"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    let denied = cli()
+        .arg("-c")
+        .arg(&path)
+        .args(["register", "--jwt-file", "missing"])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("terms not accepted"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}

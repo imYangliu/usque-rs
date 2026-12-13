@@ -75,8 +75,11 @@ enum Commands {
         model: String,
         #[arg(short, long)]
         name: Option<String>,
-        #[arg(long)]
+        /// Prefer --jwt-file to keep the assertion out of the command line.
+        #[arg(long, conflicts_with = "jwt_file")]
         jwt: Option<String>,
+        #[arg(long)]
+        jwt_file: Option<std::path::PathBuf>,
         #[arg(short, long)]
         accept_tos: bool,
         #[arg(long, value_enum, default_value = "secp256r1")]
@@ -89,6 +92,9 @@ enum Commands {
         name: Option<String>,
         #[arg(short = 'r', long)]
         regen_key: bool,
+        /// Retry enrollment with credentials from CONFIG.pending, without registering again.
+        #[arg(long, conflicts_with = "regen_key")]
+        resume: bool,
         #[arg(long, value_enum, requires = "regen_key")]
         key_type: Option<KeyType>,
     },
@@ -246,6 +252,23 @@ impl TunnelArgs {
     }
 }
 
+#[cfg(any(feature = "registration", feature = "l4"))]
+fn read_secret(path: &std::path::Path, limit: usize) -> Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(limit as u64 + 3)
+        .read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() <= limit + 2, "secret file too large");
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    anyhow::ensure!(
+        !text.is_empty() && text.len() <= limit && !text.contains(['\n', '\r', '\0']),
+        "expected one non-empty line in the secret file"
+    );
+    Ok(text.to_owned())
+}
+
 #[cfg(feature = "registration")]
 fn confirm(question: &str) -> Result<bool> {
     eprint!("{question} [y/N] ");
@@ -313,6 +336,7 @@ async fn main() -> Result<()> {
             model,
             name,
             jwt,
+            jwt_file,
             accept_tos,
             key_type,
         } => {
@@ -324,60 +348,39 @@ async fn main() -> Result<()> {
             {
                 anyhow::bail!("terms not accepted");
             }
-            let key = key_type.generate()?;
-            let account = register::register(&model, &locale, jwt.as_deref()).await?;
-            let enrolled = register::enroll_key(
-                &account.id,
-                &account.token,
-                &key.public_key_to_der()?,
-                name.as_deref(),
-            )
-            .await?;
-            let cfg = Config::from_account_data(
-                &enrolled,
-                &account.token,
-                &key.ec_key()?.private_key_to_der()?,
-            )?;
-            tls::prepare_tls_material(&cfg)?;
-            cfg.save(path)?;
+            let assertion = if let Some(file) = jwt_file {
+                Some(read_secret(&file, 16384)?)
+            } else {
+                jwt
+            };
+            let device = register::NewDevice {
+                model: &model,
+                locale: &locale,
+                jwt: assertion.as_deref(),
+                key_type,
+                name: name.as_deref(),
+            };
+            register::Api::new()?.create(path, device).await?;
             log::info!("saved device configuration to {path}");
         }
         #[cfg(feature = "registration")]
         Commands::Enroll {
             name,
             regen_key,
+            resume,
             key_type,
         } => {
-            let mut old = Config::load(path)?;
-            let key = if regen_key {
-                key_type.unwrap_or(KeyType::P256).generate()?
+            use register::Enrollment;
+            let action = if resume {
+                Enrollment::Resume
+            } else if regen_key {
+                Enrollment::Rotate(key_type.unwrap_or(KeyType::P256))
             } else {
-                tls::device_key(&old)?
+                Enrollment::Refresh
             };
-            let der = key.ec_key()?.private_key_to_der()?;
-            let recovery = format!("{path}.pending");
-            if regen_key {
-                old.private_key = STANDARD.encode(&der);
-                old.save_new(&recovery)?;
-                log::info!("saved private recovery configuration to {recovery} pending successful enrollment");
-            }
-            let data = register::enroll_key(
-                &old.id,
-                &old.access_token,
-                &key.public_key_to_der()?,
-                name.as_deref(),
-            )
-            .await?;
-            let mut cfg = Config::from_account_data(&data, &old.access_token, &der)?;
-            cfg.extra = old.extra;
-            if cfg.license.is_empty() {
-                cfg.license = old.license;
-            }
-            tls::prepare_tls_material(&cfg)?;
-            cfg.save(path)?;
-            if regen_key {
-                std::fs::remove_file(&recovery)?;
-            }
+            register::Api::new()?
+                .enroll(path, action, name.as_deref())
+                .await?;
             log::info!("refreshed {path}");
         }
         Commands::Export { output } => {

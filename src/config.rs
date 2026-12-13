@@ -8,7 +8,7 @@ use std::path::Path;
 #[cfg(feature = "registration")]
 use crate::register::AccountData;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub private_key: String,
     pub endpoint_v4: String,
