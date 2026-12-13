@@ -29,6 +29,25 @@ fn compatibility_flags_parse_before_or_after_the_command() {
         ],
         vec!["enroll", "-c", "/nonexistent-usque-file"],
         vec!["doctor", "--offline", "-c", "/nonexistent-usque-file"],
+        vec![
+            "l4-socks",
+            "-b",
+            "127.0.0.1",
+            "-p",
+            "8011",
+            "--system-dns",
+            "-c",
+            "/nonexistent-usque-file",
+        ],
+        vec![
+            "l4-http-proxy",
+            "-u",
+            "test",
+            "-w",
+            "test",
+            "-c",
+            "/nonexistent-usque-file",
+        ],
     ] {
         let out = cli().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1));

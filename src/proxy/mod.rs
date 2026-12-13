@@ -1,0 +1,182 @@
+//! Local L4 listeners. Only DNS (when a name was supplied) is resolved
+//! locally. Every target connection, including plain HTTP, goes over MASQUE.
+mod http;
+mod socks;
+#[cfg(test)]
+mod tests;
+
+use crate::l4::{Client, Stream};
+use anyhow::{ensure, Result};
+use boring::sha::sha256;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    net::{lookup_host, TcpListener},
+    task::JoinSet,
+    time::timeout,
+};
+
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Socks,
+    Http,
+}
+
+pub struct Credentials {
+    username: [u8; 32],
+    password: [u8; 32],
+}
+
+impl Credentials {
+    pub fn new(username: &str, password: &str) -> Result<Self> {
+        ensure!(
+            (1..=255).contains(&username.len()) && !username.contains(':'),
+            "expected a username of 1–255 bytes without a colon"
+        );
+        ensure!(
+            (1..=255).contains(&password.len()),
+            "expected a password of 1–255 bytes"
+        );
+        Ok(Self {
+            username: sha256(username.as_bytes()),
+            password: sha256(password.as_bytes()),
+        })
+    }
+    fn verify(&self, user: &[u8], password: &[u8]) -> bool {
+        (self.username.ct_eq(&sha256(user)) & self.password.ct_eq(&sha256(password))).into()
+    }
+}
+
+pub struct Settings {
+    pub mode: Mode,
+    pub auth: Option<Credentials>,
+    pub max_connections: usize,
+    pub dns_timeout: Duration,
+    pub connect_timeout: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Socks,
+            auth: None,
+            max_connections: 256,
+            dns_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self, address: IpAddr) -> Result<()> {
+        ensure!(
+            address.is_loopback() || self.auth.is_some(),
+            "non-loopback listeners require proxy authentication"
+        );
+        ensure!(
+            self.max_connections > 0,
+            "connection limit must be positive"
+        );
+        ensure!(
+            !self.dns_timeout.is_zero() && !self.connect_timeout.is_zero(),
+            "DNS and connect timeouts must be positive"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Dialer {
+    client: Client,
+    cfg: Arc<Settings>,
+}
+
+fn invalid_target() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid target")
+}
+
+impl Dialer {
+    async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
+        if port == 0 {
+            return Err(invalid_target());
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self.client.connect(SocketAddr::new(ip, port)).await;
+        }
+        if host.len() > 254
+            || host.strip_suffix('.').unwrap_or(host).split('.').any(|s| {
+                s.is_empty()
+                    || s.len() > 63
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return Err(invalid_target());
+        }
+        timeout(self.cfg.connect_timeout, async {
+            let mut addresses: Vec<_> = timeout(self.cfg.dns_timeout, lookup_host((host, port)))
+                .await??
+                .collect();
+            addresses.sort_by_key(SocketAddr::is_ipv6);
+            addresses.dedup();
+            let mut err = io::Error::from(io::ErrorKind::NotFound);
+            for addr in addresses.into_iter().take(4) {
+                match self.client.connect(addr).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => err = e,
+                }
+            }
+            Err(err)
+        })
+        .await?
+    }
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    client: Client,
+    settings: Settings,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    settings.validate(listener.local_addr()?.ip())?;
+    let cfg = Arc::new(settings);
+    let dialer = Dialer {
+        client,
+        cfg: cfg.clone(),
+    };
+    let forward = http::forwarder(dialer.clone());
+    let mut tasks = JoinSet::new();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            ()=&mut stop=>break,
+            r=tasks.join_next(),if !tasks.is_empty()=>{
+                match r {
+                    Some(Err(e))=>log::warn!("proxy task failed: {e}"),
+                    Some(Ok(Err(e)))=>log::debug!("client connection ended: {e}"),
+                    _=>{}
+                }
+            }
+            accepted=listener.accept(),if tasks.len()<cfg.max_connections=>{
+                let (socket,_)=accepted?;
+                socket.set_nodelay(true)?;
+                let dialer = dialer.clone();
+                let forward=forward.clone();
+                tasks.spawn(async move {
+                    match dialer.cfg.mode {
+                        Mode::Socks=>socks::handle(socket,dialer).await,
+                        Mode::Http=>http::handle(socket,dialer,forward).await,
+                    }
+                });
+            }
+        }
+    }
+    tasks.shutdown().await;
+    Ok(())
+}

@@ -1,0 +1,121 @@
+use super::*;
+use crate::test_peer::Peer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+async fn setup(mode: Mode, auth: Option<Credentials>) -> anyhow::Result<(Peer, TcpStream)> {
+    let peer = Peer::start(true, false).await?;
+    let client = Client::new(peer.tls.clone(), peer.options.clone())?;
+    let bind = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = bind.local_addr()?;
+    tokio::spawn(serve(
+        bind,
+        client,
+        Settings {
+            mode,
+            auth,
+            ..Default::default()
+        },
+        std::future::pending(),
+    ));
+    Ok((peer, TcpStream::connect(addr).await?))
+}
+
+async fn expect(s: &mut TcpStream, want: &[u8]) -> anyhow::Result<()> {
+    let mut got = vec![0; want.len()];
+    timeout(Duration::from_secs(2), s.read_exact(&mut got)).await??;
+    assert_eq!(got, want);
+    Ok(())
+}
+
+#[tokio::test]
+async fn socks5_waits_for_the_upstream_and_preserves_early_data() -> anyhow::Result<()> {
+    let (_peer, mut s) = setup(Mode::Socks, None).await?;
+    s.write_all(&[5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 10, 1, 187])
+        .await?;
+    s.write_all(b"hello").await?;
+    expect(&mut s, &[5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    expect(&mut s, b"hello").await
+}
+
+#[tokio::test]
+async fn socks5_refuses_udp_auth_failures_and_failed_connect() -> anyhow::Result<()> {
+    for (cmd, code) in [(3, 7), (2, 7), (1, 5)] {
+        let (mut peer, mut s) = setup(Mode::Socks, None).await?;
+        s.write_all(&[5, 1, 0, 5, cmd, 0, 1, 192, 0, 2, 10, 0, 9])
+            .await?;
+        expect(&mut s, &[5, 0, 5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        assert_eq!(peer.requests.try_recv().is_ok(), cmd == 1);
+    }
+    for (pw, rc) in [(b'x', 1), (b'p', 0)] {
+        let (mut peer, mut s) = setup(Mode::Socks, Some(Credentials::new("u", "p")?)).await?;
+        s.write_all(&[5, 2, 0, 2, 1, 1, b'u', 1, pw]).await?;
+        expect(&mut s, &[5, 2, 1, rc]).await?;
+        assert!(peer.requests.try_recv().is_err());
+    }
+    Ok(())
+}
+
+async fn status(s: &mut TcpStream) -> anyhow::Result<u16> {
+    timeout(Duration::from_secs(2), async {
+        let mut data = Vec::new();
+        while data.len() < 8192 && !data.ends_with(b"\r\n\r\n") {
+            data.push(s.read_u8().await?);
+        }
+        let head = std::str::from_utf8(&data)?;
+        Ok(head.split_ascii_whitespace().nth(1).unwrap().parse()?)
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn http_connect_checks_auth_target_and_delivers_pipelined_data() -> anyhow::Result<()> {
+    for (target, secret, code) in [
+        ("192.0.2.10:443", "bad", 407),
+        ("192.0.2.10:9", "dTpw", 502),
+        ("[2001:db8::4]:443", "dTpw", 200),
+    ] {
+        let (mut peer, mut s) = setup(Mode::Http, Some(Credentials::new("u", "p")?)).await?;
+        s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {secret}\r\n\r\nearly").as_bytes()).await?;
+        assert_eq!(status(&mut s).await?, code);
+        if code == 200 {
+            expect(&mut s, b"early").await?;
+        }
+        assert_eq!(peer.requests.try_recv().is_ok(), code != 407);
+    }
+    Ok(())
+}
+
+#[test]
+fn public_listener_requires_real_credentials() {
+    let mut cfg = Settings::default();
+    assert!(cfg.validate("127.0.0.1".parse().unwrap()).is_ok());
+    assert!(cfg.validate("::1".parse().unwrap()).is_ok());
+    assert!(cfg.validate("0.0.0.0".parse().unwrap()).is_err());
+    assert!(Credentials::new("u", "").is_err());
+    cfg.auth = Some(Credentials::new("u", "p").unwrap());
+    assert!(cfg.validate("::".parse().unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn plain_http_uses_origin_form_and_never_relays_proxy_credentials() -> anyhow::Result<()> {
+    let (_peer, mut s) = setup(Mode::Http, Some(Credentials::new("u", "p")?)).await?;
+    s.write_all(b"GET http://192.0.2.1/s?q=1 HTTP/1.1\r\nHost: wrong.example\r\nConnection: close,x-remove\r\nX-Remove: secret\r\nProxy-Authorization: Basic dTpw\r\nProxy-Connection: keep-alive\r\nAuthorization: origin\r\n\r\n").await?;
+    let mut data = Vec::new();
+    timeout(Duration::from_secs(3), s.read_to_end(&mut data)).await??;
+    let response = String::from_utf8(data)?.to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 200"), "{response}");
+    assert!(response.contains("get /s?q=1 http/1.1\r\n"));
+    assert!(response.contains("host: 192.0.2.1"));
+    assert!(response.contains("authorization: origin"));
+    for omit in [
+        "wrong.example",
+        "x-remove",
+        "proxy-authorization",
+        "proxy-connection",
+        "x-response-hop",
+    ] {
+        assert!(!response.contains(omit), "{response}");
+    }
+    Ok(())
+}

@@ -16,6 +16,12 @@ boring = "5.6"
 octets = "0.3"
 bytes = "1"
 humantime = "2"
+tokio-util = { version = "0.7", features = ["rt"] }
+subtle = "2"
+tower-service = "0.3"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+http-body-util = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
 
 tokio = { version = "1", features = ["io-util", "net", "macros", "rt", "time", "signal", "process", "sync"] }

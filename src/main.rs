@@ -28,15 +28,17 @@
 #[cfg(target_os = "linux")]
 mod tun_device;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
 use std::{path::Path, time::Duration};
 use usque_rs::{
     config::Config,
+    l4,
+    proxy::{self, Credentials, Mode, Settings},
     register,
     tls::{self, KeyType},
-    transport::{Options, IP_SNI},
+    transport::{Options, IP_SNI, L4_SNI},
     tunnel::Tunnel,
 };
 
@@ -95,6 +97,12 @@ enum Commands {
     /// Create a Linux TUN interface without changing host routes.
     #[command(name = "nativetun")]
     NativeTun(TunArgs),
+    /// TCP-only SOCKS5 via HTTP/3 CONNECT (default port 1080).
+    #[command(name = "l4-socks")]
+    L4Socks(ProxyArgs),
+    /// HTTP and HTTPS proxy via HTTP/3 CONNECT (default port 8000).
+    #[command(name = "l4-http-proxy")]
+    L4HttpProxy(ProxyArgs),
     /// Print the client version.
     Version,
 }
@@ -150,6 +158,77 @@ impl Network {
         opts.validate()?;
         Ok(opts)
     }
+}
+
+#[derive(Args)]
+struct ProxyArgs {
+    #[command(flatten)]
+    net: Network,
+    #[arg(short, long, default_value = "127.0.0.1")]
+    bind: std::net::IpAddr,
+    #[arg(short, long,value_parser=clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
+    #[arg(short, long)]
+    username: Option<String>,
+    /// Prefer --password-file. Command-line passwords are visible in process listings.
+    #[arg(
+        short = 'w',
+        long,
+        conflicts_with = "password_file",
+        requires = "username"
+    )]
+    password: Option<String>,
+    #[arg(long, requires = "username")]
+    password_file: Option<std::path::PathBuf>,
+    /// Resolve names locally via the system resolver (default).
+    #[arg(long)]
+    system_dns: bool,
+    #[arg(short='t',long,default_value="2s",value_parser=duration)]
+    dns_timeout: Duration,
+    #[arg(long,default_value_t=256,value_parser=clap::value_parser!(u16).range(1..))]
+    max_connections: u16,
+}
+
+async fn run_proxy(cfg: &Config, args: ProxyArgs, mode: Mode, require_pq: bool) -> Result<()> {
+    use std::io::Read;
+    let opts = args.net.options(cfg, L4_SNI, require_pq)?;
+    let auth = if let Some(user) = args.username {
+        let pass = if let Some(path) = args.password_file {
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .context("open password file")?
+                .take(258)
+                .read_to_string(&mut text)?;
+            ensure!(text.len() < 258, "password file too large");
+            text.trim_end_matches(['\n', '\r']).to_owned()
+        } else {
+            args.password
+                .context("supply --password-file or --password with --username")?
+        };
+        Some(Credentials::new(&user, &pass)?)
+    } else {
+        None
+    };
+    let (name, default_port) = match mode {
+        Mode::Socks => ("SOCKS5", 1080),
+        Mode::Http => ("HTTP", 8000),
+    };
+    let settings = Settings {
+        mode,
+        auth,
+        max_connections: usize::from(args.max_connections),
+        dns_timeout: args.dns_timeout,
+        connect_timeout: opts.connect_timeout,
+    };
+    settings.validate(args.bind)?;
+    let client = l4::Client::new(tls::prepare_tls_material(cfg)?, opts)?;
+    let listener =
+        tokio::net::TcpListener::bind((args.bind, args.port.unwrap_or(default_port))).await?;
+    log::info!(
+        "L4 {name} listening on {} (TCP only, local system DNS)",
+        listener.local_addr()?
+    );
+    proxy::serve(listener, client, settings, shutdown()).await
 }
 
 #[derive(Args)]
@@ -301,6 +380,12 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::L4Socks(args) => {
+            run_proxy(&Config::load(path)?, args, Mode::Socks, cli.require_pq).await?;
+        }
+        Commands::L4HttpProxy(args) => {
+            run_proxy(&Config::load(path)?, args, Mode::Http, cli.require_pq).await?;
+        }
         Commands::NativeTun(args) => {
             let cfg = Config::load(path)?;
             let opts = args.net.options(&cfg, IP_SNI, cli.require_pq)?;
@@ -324,7 +409,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 async fn shutdown() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("register SIGTERM");
@@ -333,9 +418,13 @@ async fn shutdown() {
         _=tokio::signal::ctrl_c()=>{},
     }
 }
+#[cfg(not(unix))]
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[cfg(target_os = "linux")]
 async fn run_tun(cfg: &Config, opts: Options, args: TunArgs) -> Result<()> {
-    use anyhow::Context;
     use tun::AbstractDevice;
     use usque_rs::tunnel::{self, Hooks, TunnelOptions};
     let tls = tls::prepare_tls_material(cfg)?;

@@ -2,7 +2,9 @@
 pub mod config;
 mod datagram;
 pub mod icmp;
+pub mod l4;
 pub mod packet;
+pub mod proxy;
 pub mod register;
 #[cfg(test)]
 mod test_peer;
