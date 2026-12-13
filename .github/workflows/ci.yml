@@ -1,72 +1,66 @@
 name: CI
 
-on:
-  push:
-    branches: ["**"]
-  pull_request:
-    branches: ["**"]
+on: [push, pull_request]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+  rust:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Default
+            features: ""
+          - name: TUN only
+            features: --no-default-features
+          - name: Full
+            features: --all-features
+          - name: MSRV
+            features: --all-features
+            toolchain: 1.88.0
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt
+          persist-credentials: false
+
+      - name: Install build and Linux test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build golang-go perl pkg-config clang libclang-dev nasm iproute2
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: ${{ matrix.toolchain || 'stable' }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
 
       - name: Check formatting
+        if: matrix.name == 'Full'
         run: cargo fmt --all --check
 
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - name: Check the minimum Rust version
+        if: matrix.name == 'MSRV'
+        run: cargo check --locked --all-targets --all-features
 
-      - name: Install build dependencies
+      - name: Lint and test
+        if: matrix.name != 'MSRV'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build golang-go perl \
-            pkg-config clang libclang-dev nasm
+          cargo clippy --locked --all-targets ${{ matrix.features }} -- -D warnings
+          cargo test --locked ${{ matrix.features }}
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build golang-go perl \
-            pkg-config clang libclang-dev nasm
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run tests
-        run: cargo test --all
+      - name: Test real TUN and dual-stack QUIC echo in isolated namespaces
+        if: matrix.name == 'Full'
+        run: python3 scripts/check_linux.py

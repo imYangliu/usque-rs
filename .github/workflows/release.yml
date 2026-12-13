@@ -15,7 +15,7 @@ env:
 
 jobs:
   build:
-    name: Build / ${{ matrix.target }}
+    name: Build / ${{ matrix.artifact_name }}
     runs-on: ubuntu-latest
 
     strategy:
@@ -25,10 +25,20 @@ jobs:
           # ── x86_64 ──────────────────────────────────────────────────────
           - target: x86_64-unknown-linux-musl
             artifact_name: usque-rs-x86_64-linux-musl
+            features: --all-features
+
+          - target: x86_64-unknown-linux-musl
+            artifact_name: usque-rs-x86_64-linux-musl-tun
+            features: --no-default-features
 
           # ── 64-bit ARM ───────────────────────────────────────────────────
           - target: aarch64-unknown-linux-musl
             artifact_name: usque-rs-aarch64-linux-musl
+            features: --all-features
+
+          - target: aarch64-unknown-linux-musl
+            artifact_name: usque-rs-aarch64-linux-musl-tun
+            features: --no-default-features
 
           # ── 32-bit ARM ───────────────────────────────────────────────────
           - target: armv7-unknown-linux-musleabihf
@@ -52,60 +62,44 @@ jobs:
             panic_strategy: unwind
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: ${{ matrix.toolchain || 'stable' }}
 
       - name: Cache Rust registry
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.artifact_name }}
 
       - name: Install cross
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cross
 
       - name: Build (release)
         env:
           CARGO_PROFILE_RELEASE_PANIC: ${{ matrix.panic_strategy || 'abort' }}
-        run: cross build --release --target ${{ matrix.target }}
-
-      - name: Strip binary
-        run: |
-          sudo apt-get install -y --no-install-recommends llvm 2>/dev/null || true
-          if command -v llvm-strip &>/dev/null; then
-            llvm-strip --strip-all target/${{ matrix.target }}/release/usque-rs
-          else
-            # Fallback: find the versioned llvm-strip (e.g. llvm-strip-18)
-            STRIP=$(ls /usr/bin/llvm-strip-* 2>/dev/null | sort -V | tail -1)
-            if [[ -n "$STRIP" ]]; then
-              "$STRIP" --strip-all target/${{ matrix.target }}/release/usque-rs
-            else
-              echo "No llvm-strip found, skipping strip step."
-            fi
-          fi
+        run: cross build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
 
       - name: Package archive
         id: pkg
+        env:
+          ARTIFACT: ${{ matrix.artifact_name }}
         run: |
-          ARCHIVE="${{ matrix.artifact_name }}-${{ github.ref_name }}.tar.gz"
+          ARCHIVE="$ARTIFACT-$GITHUB_REF_NAME.tar.gz"
           tar czf "$ARCHIVE" \
             -C target/${{ matrix.target }}/release \
             usque-rs
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum "$ARCHIVE" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-
-      - name: Generate checksum
-        run: |
-          sha256sum "${{ steps.pkg.outputs.archive }}" \
-            > "${{ steps.pkg.outputs.archive }}.sha256"
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
 
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
             ${{ steps.pkg.outputs.archive }}
