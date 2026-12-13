@@ -101,13 +101,7 @@ async fn tunnel_dns_receives_queries_without_host_connectivity() -> anyhow::Resu
         for _ in 0..2 {
             let (n, addr) = server.recv_from(&mut query).await?;
             assert_eq!(addr.ip(), std::net::IpAddr::from([192, 0, 2, 10]));
-            let end = 12 + query[12..n].iter().position(|&b| b == 0).unwrap() + 5;
-            let mut reply = query[..end].to_vec();
-            let a = &reply[end - 4..end - 2] == b"\x00\x01";
-            reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(a), 0, 0, 0, 0]);
-            if a {
-                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 22]);
-            }
+            let reply = crate::test_peer::dns_reply(&query[..n], &["192.0.2.22".parse()?], false);
             server.send_to(&reply, addr).await?;
         }
         anyhow::Ok(())
@@ -131,30 +125,13 @@ async fn truncated_dns_retries_tcp_inside_the_same_tunnel() -> anyhow::Result<()
         let mut query = [0; 1500];
         for _ in 0..2 {
             let (n, from) = udp.recv_from(&mut query).await?;
-            let end = 12 + query[12..n].iter().position(|&b| b == 0).unwrap() + 5;
-            let mut reply = query[..end].to_vec();
-            let truncated = &reply[end - 4..end - 2] == b"\x00\x01";
-            reply[2..12].copy_from_slice(&[
-                if truncated { 0x83 } else { 0x81 },
-                0x80,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]);
+            let reply = crate::test_peer::dns_reply(&query[..n], &[], true);
             udp.send_to(&reply, from).await?;
         }
         tcp.established().await?;
         let n = usize::from(tcp.read_u16().await?);
         tcp.read_exact(&mut query[..n]).await?;
-        let end = 12 + query[12..n].iter().position(|&b| b == 0).unwrap() + 5;
-        let mut reply = query[..end].to_vec();
-        reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 55]);
+        let reply = crate::test_peer::dns_reply(&query[..n], &["192.0.2.55".parse()?], false);
         tcp.write_u16(reply.len() as u16).await?;
         tcp.write_all(&reply).await?;
         tcp.shutdown().await?;

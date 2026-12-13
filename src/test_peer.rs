@@ -177,3 +177,35 @@ impl Peer {
         })
     }
 }
+
+/// Minimal DNS responder for the loopback and the virtual network tests.
+#[cfg(feature = "l4")]
+pub(crate) fn dns_reply(query: &[u8], records: &[std::net::IpAddr], truncate_a: bool) -> Vec<u8> {
+    let end = 12 + query[12..].iter().position(|&b| b == 0).unwrap() + 5;
+    let mut reply = query[..end].to_vec();
+    let a = &reply[end - 4..end - 2] == b"\x00\x01";
+    let tc = truncate_a && a;
+    reply[2..12].copy_from_slice(&[if tc { 0x83 } else { 0x81 }, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for record in records.iter().filter(|r| !tc && r.is_ipv4() == a) {
+        reply[7] += 1;
+        reply.extend_from_slice(&[
+            0xc0,
+            12,
+            0,
+            if a { 1 } else { 28 },
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            if a { 4 } else { 16 },
+        ]);
+        match record {
+            std::net::IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
+            std::net::IpAddr::V6(ip) => reply.extend_from_slice(&ip.octets()),
+        }
+    }
+    reply
+}

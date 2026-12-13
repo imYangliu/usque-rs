@@ -10,6 +10,7 @@ pub use tcp::Tcp;
 mod tests;
 mod udp;
 
+use crate::config::unicast;
 use anyhow::{ensure, Result};
 pub use device::VirtualTun;
 use smoltcp::{
@@ -59,8 +60,7 @@ impl Stack {
             "invalid userspace MTU"
         );
         ensure!(
-            v4.is_none_or(|a| !a.is_unspecified() && !a.is_multicast() && !a.is_broadcast())
-                && v6.is_none_or(|a| !a.is_unspecified() && !a.is_multicast()),
+            v4.is_none_or(|a| unicast(a.into())) && v6.is_none_or(|a| unicast(a.into())),
             "invalid tunnel address"
         );
         let mut seed = [0u8; 8];
@@ -111,6 +111,12 @@ impl Stack {
         })));
         Ok((stack.clone(), VirtualTun::new(stack)))
     }
+    pub(crate) fn supports(&self, endpoint: SocketAddr) -> bool {
+        self.state().check(endpoint).is_ok()
+    }
+    pub(crate) fn mtu(&self) -> usize {
+        self.state().mtu
+    }
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("network state lock poisoned")
     }
@@ -126,7 +132,7 @@ impl State {
         }
     }
     fn check(&self, endpoint: SocketAddr) -> io::Result<()> {
-        if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
+        if endpoint.port() == 0 || !unicast(endpoint.ip()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         if (endpoint.is_ipv4() && !self.v4) || (endpoint.is_ipv6() && !self.v6) {

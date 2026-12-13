@@ -134,7 +134,8 @@ pub(super) struct IpProxyArgs {
     no_tunnel_ipv4: bool,
     #[arg(short = 'S', long)]
     no_tunnel_ipv6: bool,
-    #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(576..))]
+    /// Userspace TCP uses a fixed MSS. IPv6 requires 1280.
+    #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(576..=1280))]
     mtu: u16,
     #[arg(long)]
     always_reconnect: bool,

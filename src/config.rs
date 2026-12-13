@@ -33,17 +33,25 @@ fn address(value: &str) -> Result<IpAddr> {
         .context("invalid endpoint address")
 }
 
+pub(crate) fn unicast(ip: IpAddr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip,IpAddr::V4(a) if a.is_broadcast())
+}
+
 impl Config {
     pub fn validate_addresses(&self, ipv4: bool, ipv6: bool) -> Result<()> {
         if ipv4 {
-            self.ipv4
+            let ip = self
+                .ipv4
                 .parse::<Ipv4Addr>()
                 .context("invalid tunnel IPv4")?;
+            anyhow::ensure!(unicast(ip.into()), "invalid tunnel IPv4");
         }
         if ipv6 {
-            self.ipv6
+            let ip = self
+                .ipv6
                 .parse::<Ipv6Addr>()
                 .context("invalid tunnel IPv6")?;
+            anyhow::ensure!(unicast(ip.into()), "invalid tunnel IPv6");
         }
         Ok(())
     }
@@ -54,6 +62,7 @@ impl Config {
         } else {
             IpAddr::V4(self.endpoint_v4.parse().context("invalid endpoint_v4")?)
         };
+        anyhow::ensure!(unicast(ip) && port != 0, "invalid endpoint address or port");
         Ok(SocketAddr::new(ip, port))
     }
     pub fn load(path: &str) -> Result<Self> {
@@ -116,21 +125,8 @@ impl Config {
             ep_v4.is_ipv4() && ep_v6.is_ipv6(),
             "wrong endpoint address family"
         );
-        account
-            .config
-            .interface
-            .addresses
-            .v4
-            .parse::<Ipv4Addr>()
-            .context("invalid tunnel IPv4")?;
-        account
-            .config
-            .interface
-            .addresses
-            .v6
-            .parse::<Ipv6Addr>()
-            .context("invalid tunnel IPv6")?;
-        Ok(Self {
+        anyhow::ensure!(unicast(ep_v4) && unicast(ep_v6), "invalid endpoint address");
+        let cfg = Self {
             private_key: base64::engine::general_purpose::STANDARD.encode(priv_key_der),
             endpoint_v4: ep_v4.to_string(),
             endpoint_v6: ep_v6.to_string(),
@@ -141,7 +137,9 @@ impl Config {
             ipv4: account.config.interface.addresses.v4.clone(),
             ipv6: account.config.interface.addresses.v6.clone(),
             extra: serde_json::Map::new(),
-        })
+        };
+        cfg.validate_addresses(true, true)?;
+        Ok(cfg)
     }
 
     pub fn get_ec_private_key_der(&self) -> Result<Vec<u8>> {

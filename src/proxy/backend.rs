@@ -37,6 +37,13 @@ impl Backend {
             Self::Tunnel(stack) => stack.connect(addr).await.map(Stream::Tunnel),
         }
     }
+    pub(super) fn supports(&self, addr: SocketAddr) -> bool {
+        match self {
+            Self::Direct(_) => crate::config::unicast(addr.ip()),
+            #[cfg(feature = "netstack")]
+            Self::Tunnel(stack) => stack.supports(addr),
+        }
+    }
     pub(super) fn supports_udp(&self) -> bool {
         match self {
             Self::Direct(_) => false,

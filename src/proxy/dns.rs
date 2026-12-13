@@ -116,13 +116,7 @@ async fn custom_resolver_uses_only_its_configured_loopback_peer() -> Result<()> 
         let mut buffer = [0; 1500];
         for _ in 0..2 {
             let (n, addr) = server.recv_from(&mut buffer).await?;
-            let end = 12 + buffer[12..n].iter().position(|&b| b == 0).unwrap() + 5;
-            let mut reply = buffer[..end].to_vec();
-            let a = &reply[end - 4..end - 2] == b"\x00\x01";
-            reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(a), 0, 0, 0, 0]);
-            if a {
-                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 33]);
-            }
+            let reply = crate::test_peer::dns_reply(&buffer[..n], &["192.0.2.33".parse()?], false);
             server.send_to(&reply, addr).await?;
         }
         anyhow::Ok(())

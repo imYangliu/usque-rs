@@ -120,3 +120,58 @@ async fn plain_http_uses_origin_form_and_never_relays_proxy_credentials() -> any
     }
     Ok(())
 }
+
+#[cfg(feature = "netstack")]
+#[tokio::test]
+async fn target_selection_keeps_ipv6_when_a_records_fill_the_budget() -> anyhow::Result<()> {
+    use crate::netstack::Stack;
+    use tokio::net::UdpSocket;
+    let server = UdpSocket::bind("127.0.0.1:0").await?;
+    let dns = Dns::custom(&[server.local_addr()?], Duration::from_secs(1))?;
+    let echo = tokio::spawn(async move {
+        let mut query = [0; 1500];
+        let records = [
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "192.0.2.4",
+            "2001:db8::99",
+        ]
+        .map(|s| s.parse().unwrap());
+        for _ in 0..2 {
+            let (n, from) = server.recv_from(&mut query).await?;
+            server
+                .send_to(
+                    &crate::test_peer::dns_reply(&query[..n], &records, false),
+                    from,
+                )
+                .await?;
+        }
+        anyhow::Ok(())
+    });
+    let cfg = Arc::new(Settings {
+        dns,
+        ..Settings::default()
+    });
+    for v4 in [None, Some("192.0.2.7".parse()?)] {
+        let (stack, _dev) = Stack::new(v4, Some("2001:db8::7".parse()?), 1280)?;
+        let dialer = Dialer {
+            client: stack.into(),
+            cfg: cfg.clone(),
+        };
+        let result = dialer.resolve("example.org.", 443).await?;
+        let v6 = "[2001:db8::99]:443".parse()?;
+        if v4.is_none() {
+            assert_eq!(result, [v6]);
+            assert_eq!(
+                dialer.resolve("192.0.2.3", 443).await.unwrap_err().kind(),
+                io::ErrorKind::NetworkUnreachable
+            );
+        } else {
+            assert_eq!(result.len(), 4);
+            assert_eq!(result[1], v6);
+        }
+    }
+    timeout(Duration::from_secs(2), echo).await???;
+    Ok(())
+}

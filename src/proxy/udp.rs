@@ -124,8 +124,11 @@ pub(super) async fn relay(mut control: TcpStream, dialer: Dialer, port: u16) -> 
         .write_all(&header([5, 0, 0], local.local_addr()?))
         .await?;
     let mut upstream = Association::default();
-    let mut input = vec![0; 65535];
-    let mut output = vec![0; 65535];
+    // The longest SOCKS header is 262 bytes. Keep a spare byte so a
+    // truncated datagram can never masquerade as a valid MTU-sized packet.
+    let mtu = stack.mtu();
+    let mut input = vec![0; mtu + 263];
+    let mut output = vec![0; mtu];
     let mut eof = [0; 1];
     let mut lookups = JoinSet::new();
     loop {
@@ -134,7 +137,7 @@ pub(super) async fn relay(mut control: TcpStream, dialer: Dialer, port: u16) -> 
             ()=upstream.expire(dialer.cfg.udp_timeout)=>upstream=Association::default(),
             packet=local.recv_from(&mut input)=>{
                 let (n,from)=packet?;
-                if from.ip()!=peer || client.is_some_and(|seen|seen!=from){continue;}
+                if n>=input.len() || from.ip()!=peer || client.is_some_and(|seen|seen!=from){continue;}
                 let Some((target,payload))=parse(&input[..n]) else{continue};
                 client=Some(from);
                 match target {
@@ -153,7 +156,7 @@ pub(super) async fn relay(mut control: TcpStream, dialer: Dialer, port: u16) -> 
             }
             resolved=lookups.join_next(), if !lookups.is_empty()=>{
                 if let Some(Ok(Ok((addresses,payload))))=resolved{
-                    for addr in addresses.into_iter().take(4) {
+                    for addr in addresses {
                         if upstream.send(stack,addr,&payload).await.is_ok(){break;}
                     }
                 }

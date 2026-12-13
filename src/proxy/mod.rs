@@ -111,7 +111,12 @@ impl Dialer {
             return Err(invalid_target());
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![SocketAddr::new(ip, port)]);
+            let addr = SocketAddr::new(ip, port);
+            return if self.client.supports(addr) {
+                Ok(vec![addr])
+            } else {
+                Err(io::ErrorKind::NetworkUnreachable.into())
+            };
         }
         if host.len() > 254
             || host.strip_suffix('.').unwrap_or(host).split('.').any(|s| {
@@ -124,17 +129,37 @@ impl Dialer {
         {
             return Err(invalid_target());
         }
-        let mut addresses: Vec<_> =
-            timeout(self.cfg.dns_timeout, self.cfg.dns.lookup(host, port)).await??;
-        addresses.sort_by_key(SocketAddr::is_ipv6);
-        addresses.dedup();
-        Ok(addresses)
+        let addresses = timeout(self.cfg.dns_timeout, self.cfg.dns.lookup(host, port)).await??;
+        // Keep the resolver's order within each family. A long list of A
+        // records must not crowd out the only reachable AAAA record.
+        let mut targets = Vec::with_capacity(4);
+        let mut candidates = [Vec::new(), Vec::new()];
+        for &addr in &addresses {
+            let queue = &mut candidates[usize::from(addr.is_ipv6())];
+            if queue.len() < 4 && self.client.supports(addr) && !queue.contains(&addr) {
+                queue.push(addr);
+            }
+        }
+        for i in 0..4 {
+            for family in &candidates {
+                if let Some(&addr) = family.get(i) {
+                    targets.push(addr);
+                    if targets.len() == 4 {
+                        return Ok(targets);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() && !addresses.is_empty() {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        Ok(targets)
     }
     async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
         timeout(self.cfg.connect_timeout, async {
             let addresses = self.resolve(host, port).await?;
             let mut err = io::Error::from(io::ErrorKind::NotFound);
-            for addr in addresses.into_iter().take(4) {
+            for addr in addresses {
                 match self.client.connect(addr).await {
                     Ok(stream) => return Ok(stream),
                     Err(e) => err = e,

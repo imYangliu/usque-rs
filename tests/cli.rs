@@ -191,3 +191,41 @@ fn a_live_probe_cannot_be_requested_in_offline_mode() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
 }
+
+#[cfg(feature = "netstack")]
+#[test]
+fn userspace_tcp_cannot_advertise_an_unreachable_mss() {
+    for cmd in ["socks", "http-proxy"] {
+        let out = cli()
+            .args([cmd, "--mtu", "1500", "-c", "/nonexistent-usque-file"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("1280"));
+    }
+}
+
+#[test]
+fn doctor_rejects_unusable_addresses_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device.json");
+    for (field, value) in [
+        ("ipv4", "0.0.0.0"),
+        ("ipv6", "::"),
+        ("ipv4", "255.255.255.255"),
+        ("ipv6", "ff02::1"),
+        ("endpoint_v4", "0.0.0.0"),
+    ] {
+        let mut cfg = fixture();
+        cfg[field] = value.into();
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let out = cli()
+            .args(["doctor", "--offline", "--json", "-c"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{field}={value}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["ok"], false);
+    }
+}
