@@ -98,14 +98,7 @@ enum Commands {
         output: String,
     },
     /// Check credentials locally or open and verify a CONNECT-IP session.
-    Doctor {
-        #[command(flatten)]
-        net: Network,
-        #[arg(long)]
-        offline: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor(DoctorArgs),
     /// Create a Linux TUN interface without changing host routes.
     #[command(name = "nativetun")]
     NativeTun(TunArgs),
@@ -220,12 +213,23 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(response.trim().eq_ignore_ascii_case("y"))
 }
 
-async fn diagnose(
-    path: &str,
-    net: &Network,
+#[derive(Args)]
+struct DoctorArgs {
+    #[command(flatten)]
+    net: Network,
+    #[arg(long)]
     offline: bool,
-    require_pq: bool,
-) -> Result<serde_json::Value> {
+    #[arg(long)]
+    json: bool,
+    #[cfg(feature = "netstack")]
+    /// Resolve www.cloudflare.com through the tunnel and check both HTTPS exits.
+    #[arg(long, conflicts_with = "offline")]
+    probe: bool,
+}
+
+async fn diagnose(path: &str, args: &DoctorArgs, require_pq: bool) -> Result<serde_json::Value> {
+    let net = &args.net;
+    let offline = args.offline;
     let cfg = Config::load(path)?;
     cfg.validate_addresses(true, true)?;
     let opts = net.options(&cfg, IP_SNI, require_pq)?;
@@ -239,6 +243,17 @@ async fn diagnose(
         result["connect_ip"] = "ok".into();
         result["udp_pmtu"] = tunnel.path_mtu().into();
         result["max_ip_datagram"] = tunnel.ip_limit()?.into();
+        #[cfg(feature = "netstack")]
+        if args.probe {
+            let report = tunnel.probe(&cfg, opts.connect_timeout).await;
+            tunnel.close().await;
+            if let serde_json::Value::Object(fields) = serde_json::to_value(report?)? {
+                for (key, value) in fields {
+                    result[key] = value;
+                }
+            }
+            return Ok(result);
+        }
         tunnel.close().await;
     }
     Ok(result)
@@ -330,8 +345,10 @@ async fn main() -> Result<()> {
             cfg.private_key = STANDARD.encode(key.ec_key()?.private_key_to_der()?);
             cfg.save_new(&output)?;
         }
-        Commands::Doctor { net, offline, json } => {
-            let report = diagnose(path, &net, offline, cli.require_pq).await;
+        Commands::Doctor(args) => {
+            let json = args.json;
+            let offline = args.offline;
+            let report = diagnose(path, &args, cli.require_pq).await;
             if let Err(e) = &report {
                 if json {
                     println!(

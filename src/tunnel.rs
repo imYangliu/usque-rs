@@ -21,6 +21,11 @@ use crate::{
     transport::{status, Options, Session},
 };
 
+#[cfg(feature = "netstack")]
+mod probe;
+#[cfg(feature = "netstack")]
+pub use probe::Probe;
+
 pub struct Tunnel {
     session: Session,
     stream: u64,

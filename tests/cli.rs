@@ -180,3 +180,14 @@ fn export_converts_to_sec1_and_never_overwrites() {
     assert_eq!(std::fs::read(&out).unwrap(), saved);
     assert_eq!(std::fs::read_to_string(&input).unwrap(), cfg.to_string());
 }
+
+#[cfg(feature = "netstack")]
+#[test]
+fn a_live_probe_cannot_be_requested_in_offline_mode() {
+    let out = cli()
+        .args(["doctor", "--offline", "--probe"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+}
