@@ -699,3 +699,29 @@ async fn disabled_family_does_not_trigger_a_connection() -> Result<()> {
     assert!(peer.requests.try_recv().is_err());
     Ok(())
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn pq_is_opportunistic_unless_required_and_datagram_support_is_mandatory() -> Result<()> {
+    for strict in [false, true] {
+        let mut peer = crate::test_peer::Peer::with_groups(true, true, Some("X25519")).await?;
+        peer.options.require_pq = strict;
+        peer.options.connect_timeout = Duration::from_millis(600);
+        let result = Tunnel::connect(&peer.tls, &peer.options, true).await;
+        if strict {
+            assert!(result.is_err());
+            assert!(peer.requests.try_recv().is_err());
+        } else {
+            let mut tunnel = result?;
+            assert_eq!(tunnel.key_exchange(), "X25519");
+            tunnel.close().await;
+        }
+    }
+    let peer = crate::test_peer::Peer::start(true, false).await?;
+    let error = Tunnel::connect(&peer.tls, &peer.options, true)
+        .await
+        .err()
+        .context("no datagram support")?;
+    assert!(error.to_string().contains("DATAGRAM"), "{error}");
+    Ok(())
+}

@@ -27,6 +27,14 @@ impl Drop for Peer {
 
 impl Peer {
     pub async fn start(valid_pin: bool, datagrams: bool) -> Result<Self> {
+        Self::with_groups(valid_pin, datagrams, None).await
+    }
+
+    pub async fn with_groups(
+        valid_pin: bool,
+        datagrams: bool,
+        groups: Option<&str>,
+    ) -> Result<Self> {
         let key = KeyType::P256.generate()?;
         let cert = client_certificate(&key)?;
         let mut ctx = SslContextBuilder::new(SslMethod::tls())?;
@@ -34,6 +42,9 @@ impl Peer {
         ctx.set_private_key(&key)?;
         let mut config =
             quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ctx)?;
+        if let Some(groups) = groups {
+            config.set_curves_list(groups)?;
+        }
         config.set_application_protos(h3::APPLICATION_PROTOCOL)?;
         config.set_initial_max_data(4_000_000);
         config.set_initial_max_stream_data_bidi_remote(100000);
