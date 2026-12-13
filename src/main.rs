@@ -30,7 +30,7 @@ mod tun_device;
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
 #[cfg(feature = "registration")]
@@ -40,7 +40,7 @@ use usque_rs::{
     config::Config,
     tls,
     transport::{Options, IP_SNI},
-    tunnel::Tunnel,
+    tunnel::{IpLink, Tunnel},
 };
 
 #[cfg(feature = "l4")]
@@ -178,10 +178,8 @@ impl Network {
 struct TunArgs {
     #[command(flatten)]
     net: Network,
-    #[arg(short = 'F', long)]
-    no_tunnel_ipv4: bool,
-    #[arg(short = 'S', long)]
-    no_tunnel_ipv6: bool,
+    #[command(flatten)]
+    tunnel: TunnelArgs,
     #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(68..))]
     mtu: u16,
     /// Leave link state, addresses and MTU to the operator.
@@ -189,6 +187,16 @@ struct TunArgs {
     no_iproute2: bool,
     #[arg(short = 'n', long)]
     interface_name: Option<String>,
+    #[arg(long)]
+    persist: bool,
+}
+
+#[derive(Args)]
+struct TunnelArgs {
+    #[arg(short = 'F', long)]
+    no_tunnel_ipv4: bool,
+    #[arg(short = 'S', long)]
+    no_tunnel_ipv6: bool,
     /// Connect immediately and keep retrying even without TUN traffic.
     #[arg(long)]
     always_reconnect: bool,
@@ -198,11 +206,44 @@ struct TunArgs {
     #[arg(long,default_value="30s",value_parser=duration)]
     stats_period: Duration,
     #[arg(long)]
-    persist: bool,
-    #[arg(long)]
     on_connect: Option<std::path::PathBuf>,
     #[arg(long)]
     on_disconnect: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", feature = "netstack"))]
+impl TunnelArgs {
+    fn policy(
+        self,
+        link: IpLink,
+        cfg: &Config,
+        mode: &'static str,
+        interface: String,
+    ) -> usque_rs::tunnel::TunnelOptions {
+        use usque_rs::tunnel::{Hooks, TunnelOptions};
+        TunnelOptions {
+            link,
+            always_reconnect: self.always_reconnect,
+            reconnect_delay: self.reconnect_delay,
+            stats_period: self.stats_period,
+            hooks: Some(Hooks {
+                mode,
+                connect: self.on_connect,
+                disconnect: self.on_disconnect,
+                interface,
+                ipv4: if self.no_tunnel_ipv4 {
+                    String::new()
+                } else {
+                    cfg.ipv4.clone()
+                },
+                ipv6: if self.no_tunnel_ipv6 {
+                    String::new()
+                } else {
+                    cfg.ipv6.clone()
+                },
+            }),
+        }
+    }
 }
 
 #[cfg(feature = "registration")]
@@ -236,7 +277,7 @@ async fn diagnose(path: &str, args: &DoctorArgs, require_pq: bool) -> Result<ser
     let tls = tls::prepare_tls_material(&cfg)?;
     let mut result = serde_json::json!({"ok":true,"configuration":"ok","device_key":format!("{:?}",tls.key_type()?),"offline":offline});
     if !offline {
-        let mut tunnel = Tunnel::connect(&tls, &opts, true).await?;
+        let mut tunnel = Tunnel::connect(&tls, &opts, IpLink::default()).await?;
         result["key_exchange"] = tunnel.key_exchange().into();
         result["pin_verified"] = true.into();
         result["handshake_ms"] = (tunnel.handshake_time().as_millis() as u64).into();
@@ -389,20 +430,15 @@ async fn main() -> Result<()> {
         Commands::NativeTun(args) => {
             let cfg = Config::load(path)?;
             let opts = args.net.options(&cfg, IP_SNI, cli.require_pq)?;
-            cfg.validate_addresses(!args.no_tunnel_ipv4, !args.no_tunnel_ipv6)?;
-            ensure!(
-                args.no_tunnel_ipv6 || args.mtu >= 1280,
-                "IPv6 requires MTU >= 1280"
-            );
-            ensure!(
-                !args.no_tunnel_ipv4 || !args.no_tunnel_ipv6,
-                "both IP families disabled"
-            );
+            let v4 = !args.tunnel.no_tunnel_ipv4;
+            let v6 = !args.tunnel.no_tunnel_ipv6;
+            let link = IpLink::native(usize::from(args.mtu), v4, v6)?;
+            cfg.validate_addresses(v4, v6)?;
             #[cfg(target_os = "linux")]
-            run_tun(&cfg, opts, args).await?;
+            run_tun(&cfg, opts, args, link).await?;
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = opts;
+                let _ = (opts, link);
                 anyhow::bail!("nativetun requires Linux");
             }
         }
@@ -425,15 +461,15 @@ async fn shutdown() {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_tun(cfg: &Config, opts: Options, args: TunArgs) -> Result<()> {
+async fn run_tun(cfg: &Config, opts: Options, args: TunArgs, link: IpLink) -> Result<()> {
     use tun::AbstractDevice;
-    use usque_rs::tunnel::{self, Hooks, TunnelOptions};
+    use usque_rs::tunnel;
     let tls = tls::prepare_tls_material(cfg)?;
     let settings = tun_device::TunConfig {
         mtu: u32::from(args.mtu),
         name: args.interface_name,
-        ipv4: (!args.no_tunnel_ipv4).then(|| cfg.ipv4.clone()),
-        ipv6: (!args.no_tunnel_ipv6).then(|| cfg.ipv6.clone()),
+        ipv4: (!args.tunnel.no_tunnel_ipv4).then(|| cfg.ipv4.clone()),
+        ipv6: (!args.tunnel.no_tunnel_ipv6).then(|| cfg.ipv6.clone()),
     };
     let mut dev = tun_device::create_tun(&settings)?;
     let interface = dev.tun_name().context("get TUN name")?;
@@ -444,21 +480,6 @@ async fn run_tun(cfg: &Config, opts: Options, args: TunArgs) -> Result<()> {
         dev.persist()?;
     }
     let mut device = tun::AsyncDevice::new(dev)?;
-    let policy = TunnelOptions {
-        mtu: usize::from(args.mtu),
-        ipv4: !args.no_tunnel_ipv4,
-        ipv6: !args.no_tunnel_ipv6,
-        always_reconnect: args.always_reconnect,
-        reconnect_delay: args.reconnect_delay,
-        stats_period: args.stats_period,
-        hooks: Some(Hooks {
-            mode: "nativetun",
-            connect: args.on_connect,
-            disconnect: args.on_disconnect,
-            interface,
-            ipv4: cfg.ipv4.clone(),
-            ipv6: cfg.ipv6.clone(),
-        }),
-    };
+    let policy = args.tunnel.policy(link, cfg, "nativetun", interface);
     tunnel::maintain(&mut device, &tls, &opts, &policy, shutdown()).await
 }

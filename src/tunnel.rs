@@ -30,8 +30,7 @@ pub struct Tunnel {
     session: Session,
     stream: u64,
     prefix: Prefix,
-    ipv4: bool,
-    ipv6: bool,
+    link: IpLink,
     established: bool,
     started: Instant,
     stats: Stats,
@@ -61,11 +60,58 @@ struct PendingPacket {
 #[error("TUN I/O: {0}")]
 struct DeviceError(#[from] io::Error);
 
-fn disabled(packet: &[u8], ipv4: bool, ipv6: bool) -> bool {
-    match packet.first().map(|first| first >> 4) {
-        Some(4) => !ipv4,
-        Some(6) => !ipv6,
-        _ => false,
+/// Validated inner IP policy. Native TUN clients can process Packet Too
+/// Big notifications. Userspace MSS is fixed for the life of the socket.
+#[derive(Clone, Copy, Debug)]
+pub struct IpLink {
+    mtu: usize,
+    minimum: usize,
+    ipv4: bool,
+    ipv6: bool,
+}
+
+impl Default for IpLink {
+    fn default() -> Self {
+        Self {
+            mtu: 1280,
+            minimum: 1280,
+            ipv4: true,
+            ipv6: true,
+        }
+    }
+}
+
+impl IpLink {
+    pub fn native(mtu: usize, ipv4: bool, ipv6: bool) -> Result<Self> {
+        ensure!(ipv4 || ipv6, "both IP families disabled");
+        ensure!((68..=65535).contains(&mtu), "TUN MTU must be in 68..65535");
+        ensure!(!ipv6 || mtu >= 1280, "IPv6 requires MTU >= 1280");
+        Ok(Self {
+            mtu,
+            minimum: if ipv6 { 1280 } else { 68 },
+            ipv4,
+            ipv6,
+        })
+    }
+
+    #[cfg(feature = "netstack")]
+    pub fn userspace(mtu: usize, ipv4: bool, ipv6: bool) -> Result<Self> {
+        ensure!(
+            (576..=1280).contains(&mtu),
+            "userspace MTU must be in 576..1280"
+        );
+        Ok(Self {
+            minimum: mtu,
+            ..Self::native(mtu, ipv4, ipv6)?
+        })
+    }
+
+    fn disabled(self, packet: &[u8]) -> bool {
+        match packet.first().map(|first| first >> 4) {
+            Some(4) => !self.ipv4,
+            Some(6) => !self.ipv6,
+            _ => false,
+        }
     }
 }
 
@@ -118,13 +164,13 @@ async fn write_packet(dev: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> Res
 }
 
 impl Tunnel {
-    pub async fn connect(tls: &TlsMaterial, opts: &Options, ipv6: bool) -> Result<Self> {
-        timeout(opts.connect_timeout, Self::open(tls, opts, ipv6))
+    pub async fn connect(tls: &TlsMaterial, opts: &Options, link: IpLink) -> Result<Self> {
+        timeout(opts.connect_timeout, Self::open(tls, opts, link))
             .await
             .context("CONNECT-IP timed out")?
     }
 
-    async fn open(tls: &TlsMaterial, opts: &Options, ipv6: bool) -> Result<Self> {
+    async fn open(tls: &TlsMaterial, opts: &Options, link: IpLink) -> Result<Self> {
         let started = Instant::now();
         let mut session = Session::connect(tls, opts, true).await?;
         let request = [
@@ -143,8 +189,7 @@ impl Tunnel {
             session,
             stream,
             prefix: Prefix::new(stream / 4)?,
-            ipv4: true,
-            ipv6,
+            link,
             established: false,
             started,
             stats: Stats::default(),
@@ -158,14 +203,15 @@ impl Tunnel {
                     session.h3.dgram_enabled_by_peer(&session.wire.conn),
                     "peer does not support H3 DATAGRAM"
                 );
-                if !ipv6 || tunnel.ip_limit()? >= 1280 {
+                if tunnel.ip_limit()? >= link.minimum {
                     return Ok(tunnel);
                 }
                 // quiche starts discovery at 1200 bytes. Wait for the probe,
-                // never accept an IPv6 link below the RFC 9484 minimum.
+                // including for a fixed-MSS IPv4 userspace connection.
                 ensure!(
                     opts.discover_pmtu && session.wire.conn.pmtu().is_none(),
-                    "path cannot carry a 1280-byte IPv6 packet"
+                    "path cannot carry a {}-byte inner packet",
+                    link.minimum
                 );
             }
             tunnel.session.wire.wait().await?;
@@ -247,7 +293,7 @@ impl Tunnel {
         cap: usize,
     ) -> Result<()> {
         let payload = &mut packet.frame.payload_mut()[..packet.len];
-        if disabled(payload, self.ipv4, self.ipv6) {
+        if self.link.disabled(payload) {
             self.stats.filtered += 1;
             return Ok(());
         }
@@ -292,7 +338,7 @@ impl Tunnel {
                 self.stats.invalid += 1;
                 continue;
             };
-            if disabled(payload, self.ipv4, self.ipv6) {
+            if self.link.disabled(payload) {
                 self.stats.filtered += 1;
                 continue;
             }
@@ -314,9 +360,9 @@ impl Tunnel {
         &mut self,
         dev: &mut (impl AsyncRead + AsyncWrite + Unpin),
         pending: &mut Option<PendingPacket>,
-        mtu: usize,
         stats_period: Duration,
     ) -> Result<()> {
+        let mtu = self.link.mtu;
         let mut tick = tokio::time::interval(if stats_period.is_zero() {
             Duration::from_secs(3600)
         } else {
@@ -328,8 +374,11 @@ impl Tunnel {
         loop {
             self.control()?;
             let cap = self.ip_limit()?.min(mtu);
-            if self.ipv6 && cap < 1280 {
-                bail!("path MTU fell below IPv6 minimum");
+            if cap < self.link.minimum {
+                bail!(
+                    "path MTU fell below the minimum inner payload of {} bytes",
+                    self.link.minimum
+                );
             }
             if let Some(frame) = pending.take() {
                 const BURST: usize = 16;
@@ -372,9 +421,7 @@ impl Tunnel {
 
 /// Policy for the lifetime of a TUN interface (not an individual connection).
 pub struct TunnelOptions {
-    pub mtu: usize,
-    pub ipv4: bool,
-    pub ipv6: bool,
+    pub link: IpLink,
     pub always_reconnect: bool,
     pub reconnect_delay: Duration,
     pub stats_period: Duration,
@@ -384,9 +431,7 @@ pub struct TunnelOptions {
 impl Default for TunnelOptions {
     fn default() -> Self {
         Self {
-            mtu: 1280,
-            ipv4: true,
-            ipv6: true,
+            link: IpLink::default(),
             always_reconnect: false,
             reconnect_delay: Duration::from_secs(1),
             stats_period: Duration::from_secs(30),
@@ -448,15 +493,6 @@ pub async fn maintain(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     opts.validate()?;
-    ensure!(cfg.ipv4 || cfg.ipv6, "both IP families disabled");
-    ensure!(
-        (68..=65535).contains(&cfg.mtu),
-        "TUN MTU must be in 68..65535"
-    );
-    ensure!(
-        !cfg.ipv6 || cfg.mtu >= 1280,
-        "IPv6 requires an MTU of at least 1280"
-    );
     tokio::pin!(shutdown);
     let mut pending: Option<PendingPacket> = None;
     let mut delay = cfg.reconnect_delay.max(Duration::from_millis(50));
@@ -473,23 +509,22 @@ pub async fn maintain(
             log::info!("waiting for TUN traffic");
             pending = tokio::select! {
                 ()=&mut shutdown=>return Ok(()),
-                packet=read_first(dev,cfg.mtu)=>packet?,
+                packet=read_first(dev,cfg.link.mtu)=>packet?,
             };
         }
         if pending
             .as_mut()
-            .is_some_and(|p| disabled(&p.frame.payload_mut()[..p.len], cfg.ipv4, cfg.ipv6))
+            .is_some_and(|p| cfg.link.disabled(&p.frame.payload_mut()[..p.len]))
         {
             pending = None;
             continue;
         }
         let attempt = tokio::select! {
             ()=&mut shutdown=>return Ok(()),
-            tunnel=Tunnel::connect(tls,opts,cfg.ipv6)=>tunnel,
+            tunnel=Tunnel::connect(tls,opts,cfg.link)=>tunnel,
         };
         match attempt {
             Ok(mut tunnel) => {
-                tunnel.ipv4 = cfg.ipv4;
                 log::info!(
                     "CONNECT-IP established, max IP datagram {} bytes",
                     tunnel.ip_limit()?
@@ -506,7 +541,7 @@ pub async fn maintain(
                 }
                 let end = tokio::select! {
                     ()=&mut shutdown=>Ok(()),
-                    r=tunnel.forward(dev,&mut pending,cfg.mtu,cfg.stats_period)=>r,
+                    r=tunnel.forward(dev,&mut pending,cfg.stats_period)=>r,
                 };
                 tunnel.report();
                 tunnel.close().await;
@@ -543,7 +578,7 @@ mod tests {
     {
         let mut peer = Peer::start(true, true).await?;
         peer.options.require_pq = true;
-        let mut tun = Tunnel::connect(&peer.tls, &peer.options, true).await?;
+        let mut tun = Tunnel::connect(&peer.tls, &peer.options, IpLink::default()).await?;
         assert_eq!(tun.key_exchange(), "X25519MLKEM768");
         let headers = peer.requests.recv().await.unwrap();
         assert!(headers
@@ -558,7 +593,7 @@ mod tests {
         let mut first = read_first(&mut device, 1280).await?;
         let mut reply = vec![0; 1280];
         tokio::select! {
-            r=tun.forward(&mut device,&mut first,1280,Duration::ZERO)=>panic!("early disconnect {r:?}"),
+            r=tun.forward(&mut device,&mut first,Duration::ZERO)=>panic!("early disconnect {r:?}"),
             r=tokio::time::timeout(Duration::from_secs(1),client.read_exact(&mut reply))=>{r??;}
         }
         pkt[7] = 63;
@@ -595,7 +630,7 @@ async fn closed_tun_exits_instead_of_starting_a_reconnect_loop() -> Result<()> {
 #[tokio::test]
 async fn untrusted_quic_server_gets_no_connect_request() -> Result<()> {
     let mut peer = crate::test_peer::Peer::start(false, true).await?;
-    let err = Tunnel::connect(&peer.tls, &peer.options, true)
+    let err = Tunnel::connect(&peer.tls, &peer.options, IpLink::default())
         .await
         .err()
         .context("unexpected success")?;
@@ -655,13 +690,13 @@ async fn ready_small_packets_share_quic_packets_without_waiting_for_another_read
         }
     }
     let peer = crate::test_peer::Peer::start(true, true).await?;
-    let mut tun = Tunnel::connect(&peer.tls, &peer.options, true).await?;
+    let mut tun = Tunnel::connect(&peer.tls, &peer.options, IpLink::default()).await?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut dev = Burst { next: 0, tx };
     let mut first = read_first(&mut dev, 1280).await?;
     let before = tun.session.wire.conn.stats().sent;
     tokio::select! {
-        r=tun.forward(&mut dev,&mut first,1280,Duration::ZERO)=>panic!("early disconnect {r:?}"),
+        r=tun.forward(&mut dev,&mut first,Duration::ZERO)=>panic!("early disconnect {r:?}"),
         r=timeout(Duration::from_secs(2),async{
             for i in 0..16 {assert_eq!(rx.recv().await, Some(i));}
         })=>r?,
@@ -685,7 +720,7 @@ async fn disabled_family_does_not_trigger_a_connection() -> Result<()> {
     packet[7] = 64;
     user.write_all(&packet).await?;
     let settings = TunnelOptions {
-        ipv6: false,
+        link: IpLink::native(1280, true, false)?,
         ..TunnelOptions::default()
     };
     maintain(
@@ -707,7 +742,7 @@ async fn pq_is_opportunistic_unless_required_and_datagram_support_is_mandatory()
         let mut peer = crate::test_peer::Peer::with_groups(true, true, Some("X25519")).await?;
         peer.options.require_pq = strict;
         peer.options.connect_timeout = Duration::from_millis(600);
-        let result = Tunnel::connect(&peer.tls, &peer.options, true).await;
+        let result = Tunnel::connect(&peer.tls, &peer.options, IpLink::default()).await;
         if strict {
             assert!(result.is_err());
             assert!(peer.requests.try_recv().is_err());
@@ -718,7 +753,7 @@ async fn pq_is_opportunistic_unless_required_and_datagram_support_is_mandatory()
         }
     }
     let peer = crate::test_peer::Peer::start(true, false).await?;
-    let error = Tunnel::connect(&peer.tls, &peer.options, true)
+    let error = Tunnel::connect(&peer.tls, &peer.options, IpLink::default())
         .await
         .err()
         .context("no datagram support")?;

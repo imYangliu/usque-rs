@@ -130,26 +130,14 @@ pub(super) async fn run_proxy(
 pub(super) struct IpProxyArgs {
     #[command(flatten)]
     proxy: ProxyArgs,
-    #[arg(short = 'F', long)]
-    no_tunnel_ipv4: bool,
-    #[arg(short = 'S', long)]
-    no_tunnel_ipv6: bool,
+    #[command(flatten)]
+    tunnel: super::TunnelArgs,
     /// Userspace TCP uses a fixed MSS. IPv6 requires 1280.
     #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(576..=1280))]
     mtu: u16,
-    #[arg(long)]
-    always_reconnect: bool,
-    #[arg(short='r',long,default_value="1s",value_parser=duration)]
-    reconnect_delay: Duration,
     /// Reopen the tunnel UDP socket on demand after this idle period. Zero disables expiry.
     #[arg(long,default_value="60s",value_parser=duration)]
     udp_timeout: Duration,
-    #[arg(long,default_value="30s",value_parser=duration)]
-    stats_period: Duration,
-    #[arg(long)]
-    on_connect: Option<std::path::PathBuf>,
-    #[arg(long)]
-    on_disconnect: Option<std::path::PathBuf>,
 }
 
 #[cfg(feature = "netstack")]
@@ -162,15 +150,16 @@ pub(super) async fn run_ip_proxy(
     use usque_rs::{
         netstack::Stack,
         transport::IP_SNI,
-        tunnel::{self, Hooks, TunnelOptions},
+        tunnel::{self, IpLink},
     };
     let common = args.proxy;
     let opts = common.net.options(cfg, IP_SNI, require_pq)?;
     let tls = tls::prepare_tls_material(cfg)?;
-    let v4 = !args.no_tunnel_ipv4;
-    let v6 = !args.no_tunnel_ipv6;
+    let v4 = !args.tunnel.no_tunnel_ipv4;
+    let v6 = !args.tunnel.no_tunnel_ipv6;
     cfg.validate_addresses(v4, v6)?;
     let mtu = usize::from(args.mtu);
+    let link = IpLink::userspace(mtu, v4, v6)?;
     let (stack, mut dev) = Stack::new(
         v4.then(|| cfg.ipv4.parse()).transpose()?,
         v6.then(|| cfg.ipv6.parse()).transpose()?,
@@ -206,25 +195,11 @@ pub(super) async fn run_ip_proxy(
     };
     let (listener, mut settings) = listen(common, mode, dns, "CONNECT-IP").await?;
     settings.udp_timeout = args.udp_timeout;
-    let policy = TunnelOptions {
-        mtu,
-        ipv4: v4,
-        ipv6: v6,
-        always_reconnect: args.always_reconnect,
-        reconnect_delay: args.reconnect_delay,
-        stats_period: args.stats_period,
-        hooks: Some(Hooks {
-            mode: match mode {
-                Mode::Socks => "socks",
-                Mode::Http => "http-proxy",
-            },
-            connect: args.on_connect,
-            disconnect: args.on_disconnect,
-            interface: String::new(),
-            ipv4: cfg.ipv4.clone(),
-            ipv6: cfg.ipv6.clone(),
-        }),
+    let name = match mode {
+        Mode::Socks => "socks",
+        Mode::Http => "http-proxy",
     };
+    let policy = args.tunnel.policy(link, cfg, name, String::new());
     tokio::select! {
         result=tunnel::maintain(&mut dev,&tls,&opts,&policy,shutdown())=>result,
         result=proxy::serve(listener,stack,settings,std::future::pending())=>result,

@@ -100,7 +100,7 @@ impl Tunnel {
         };
         let mut pending = None;
         tokio::select! {
-            end=self.forward(&mut tun,&mut pending,1280,Duration::ZERO)=>{
+            end=self.forward(&mut tun,&mut pending,Duration::ZERO)=>{
                 end?;
                 anyhow::bail!("CONNECT-IP closed during probe")
             }

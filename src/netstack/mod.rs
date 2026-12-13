@@ -54,11 +54,7 @@ impl Stack {
         v6: Option<Ipv6Addr>,
         mtu: usize,
     ) -> Result<(Stack, VirtualTun)> {
-        ensure!(v4.is_some() || v6.is_some(), "no IP addresses configured");
-        ensure!(
-            (576..=65535).contains(&mtu) && (v6.is_none() || mtu >= 1280),
-            "invalid userspace MTU"
-        );
+        crate::tunnel::IpLink::userspace(mtu, v4.is_some(), v6.is_some())?;
         ensure!(
             v4.is_none_or(|a| unicast(a.into())) && v6.is_none_or(|a| unicast(a.into())),
             "invalid tunnel address"
