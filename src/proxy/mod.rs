@@ -1,6 +1,8 @@
 //! Local L4 listeners. Only DNS (when a name was supplied) is resolved
 //! locally. Every target connection, including plain HTTP, goes over MASQUE.
+mod dns;
 mod http;
+pub use dns::Dns;
 mod socks;
 #[cfg(test)]
 mod tests;
@@ -15,11 +17,7 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::{
-    net::{lookup_host, TcpListener},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -56,6 +54,7 @@ pub struct Settings {
     pub mode: Mode,
     pub auth: Option<Credentials>,
     pub max_connections: usize,
+    pub dns: Dns,
     pub dns_timeout: Duration,
     pub connect_timeout: Duration,
 }
@@ -66,6 +65,7 @@ impl Default for Settings {
             mode: Mode::Socks,
             auth: None,
             max_connections: 256,
+            dns: Dns::System,
             dns_timeout: Duration::from_secs(2),
             connect_timeout: Duration::from_secs(15),
         }
@@ -120,9 +120,8 @@ impl Dialer {
             return Err(invalid_target());
         }
         timeout(self.cfg.connect_timeout, async {
-            let mut addresses: Vec<_> = timeout(self.cfg.dns_timeout, lookup_host((host, port)))
-                .await??
-                .collect();
+            let mut addresses: Vec<_> =
+                timeout(self.cfg.dns_timeout, self.cfg.dns.lookup(host, port)).await??;
             addresses.sort_by_key(SocketAddr::is_ipv6);
             addresses.dedup();
             let mut err = io::Error::from(io::ErrorKind::NotFound);

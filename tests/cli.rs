@@ -43,6 +43,19 @@ fn compatibility_flags_parse_before_or_after_the_command() {
         ],
         #[cfg(feature = "l4")]
         vec![
+            "l4-socks",
+            "-l",
+            "-d",
+            "192.0.2.1",
+            "--dns",
+            "2001:db8::1",
+            "-t",
+            "700ms",
+            "-c",
+            "/nonexistent-usque-file",
+        ],
+        #[cfg(feature = "l4")]
+        vec![
             "l4-http-proxy",
             "-u",
             "test",

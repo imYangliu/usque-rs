@@ -195,6 +195,12 @@ struct ProxyArgs {
     password: Option<String>,
     #[arg(long, requires = "username")]
     password_file: Option<std::path::PathBuf>,
+    /// Local DNS resolver IP. Repeat for multiple servers, or omit for system DNS.
+    #[arg(short = 'd', long, conflicts_with = "system_dns")]
+    dns: Vec<std::net::IpAddr>,
+    /// Use --local-dns=false to accept only numeric targets.
+    #[arg(short='l',long,num_args=0..=1,require_equals=true,default_missing_value="true",default_value="true",action=clap::ArgAction::Set)]
+    local_dns: bool,
     /// Resolve names locally via the system resolver (default).
     #[arg(long)]
     system_dns: bool,
@@ -229,8 +235,25 @@ async fn run_proxy(cfg: &Config, args: ProxyArgs, mode: Mode, require_pq: bool) 
         Mode::Socks => ("SOCKS5", 1080),
         Mode::Http => ("HTTP", 8000),
     };
+    let dns = if !args.local_dns {
+        ensure!(
+            args.dns.is_empty() && !args.system_dns,
+            "DNS selection conflicts with --local-dns=false"
+        );
+        proxy::Dns::NumericOnly
+    } else if args.dns.is_empty() {
+        proxy::Dns::System
+    } else {
+        let servers: Vec<_> = args
+            .dns
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, 53))
+            .collect();
+        proxy::Dns::custom(&servers, args.dns_timeout)?
+    };
     let settings = Settings {
         mode,
+        dns,
         auth,
         max_connections: usize::from(args.max_connections),
         dns_timeout: args.dns_timeout,
@@ -241,8 +264,9 @@ async fn run_proxy(cfg: &Config, args: ProxyArgs, mode: Mode, require_pq: bool) 
     let listener =
         tokio::net::TcpListener::bind((args.bind, args.port.unwrap_or(default_port))).await?;
     log::info!(
-        "L4 {name} listening on {} (TCP only, local system DNS)",
-        listener.local_addr()?
+        "L4 {name} listening on {} (TCP only, {})",
+        listener.local_addr()?,
+        settings.dns.description()
     );
     proxy::serve(listener, client, settings, shutdown()).await
 }

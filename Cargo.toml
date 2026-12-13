@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["registration", "l4"]
 registration = ["dep:reqwest", "dep:chrono", "dep:hex"]
-l4 = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower-service", "dep:tokio-util", "dep:subtle"]
+l4 = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower-service", "dep:tokio-util", "dep:subtle", "dep:hickory-resolver"]
 
 [dependencies]
 quiche = "0.30.1"
@@ -24,6 +24,7 @@ humantime = "2"
 tokio-util = { optional = true, version = "0.7", features = ["rt"] }
 subtle = { optional = true, version = "2" }
 tower-service = { optional = true, version = "0.3" }
+hickory-resolver = { optional = true, version = "0.26.4", default-features = false, features = ["tokio"] }
 hyper = { optional = true, version = "1", features = ["client", "server", "http1"] }
 hyper-util = { optional = true, version = "0.1", features = ["tokio", "client-legacy", "http1"] }
 http-body-util = { optional = true, version = "0.1" }
