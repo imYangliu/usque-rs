@@ -14,6 +14,8 @@ use tokio::net::UdpSocket;
 
 pub(crate) struct Peer {
     pub tls: TlsMaterial,
+    #[cfg(target_os = "linux")]
+    pub config: Config,
     pub options: Options,
     pub requests: tokio::sync::mpsc::UnboundedReceiver<Vec<h3::Header>>,
     server: tokio::task::JoinHandle<Result<()>>,
@@ -68,7 +70,7 @@ impl Peer {
         let cfg: Config = serde_json::from_value(serde_json::json!({
             "private_key":base64::engine::general_purpose::STANDARD.encode(device.private_key_to_der()?),
             "endpoint_pub_key":String::from_utf8(pin.public_key_to_pem()?)?,
-            "endpoint_v4":"127.0.0.1","endpoint_v6":"::1","ipv4":"","ipv6":"","id":"","access_token":""
+            "endpoint_v4":"127.0.0.1","endpoint_v6":"::1","ipv4":"192.0.2.17","ipv6":"2001:db8::17","id":"test","access_token":""
         }))?;
         let tls = prepare_tls_material(&cfg)?;
         let options = Options {
@@ -201,7 +203,10 @@ impl Peer {
                             h3.send_response(
                                 conn,
                                 id,
-                                &[h3::Header::new(b":status", status)],
+                                &[
+                                    h3::Header::new(b":status", status),
+                                    h3::Header::new(b"capsule-protocol", b"?1")
+                                ],
                                 *refused
                             ),
                             Err(h3::Error::Done | h3::Error::StreamBlocked)
@@ -220,7 +225,8 @@ impl Peer {
                             Err(_) => false,
                         }
                     });
-                    while let Ok(frame) = conn.dgram_recv_buf() {
+                    while let Ok(mut frame) = conn.dgram_recv_buf() {
+                        echo_udp(&mut frame);
                         conn.dgram_send_buf(frame)?;
                     }
                 }
@@ -241,11 +247,36 @@ impl Peer {
         });
         Ok(Self {
             tls,
+            #[cfg(target_os = "linux")]
+            config: cfg,
             options,
             requests,
             server,
         })
     }
+}
+
+/// Reverse addresses and ports on the isolated benchmark's UDP frames.
+/// The two one's-complement sums are unchanged by swapping whole words.
+/// Other frames retain their contents for the raw datagram tests.
+fn echo_udp(frame: &mut [u8]) {
+    if !frame.starts_with(&[0, 0]) {
+        return;
+    }
+    let ip = &mut frame[2..];
+    let (source, width, udp) = match ip.first().map(|b| b >> 4) {
+        Some(4) if ip.len() >= 28 && ip[0] == 0x45 && ip[9] == 17 => (12, 4, 20),
+        Some(6) if ip.len() >= 48 && ip[6] == 17 => (8, 16, 40),
+        _ => return,
+    };
+    if ip[udp + 2..udp + 4] != 30455u16.to_be_bytes() {
+        return;
+    }
+    for offset in source..source + width {
+        ip.swap(offset, offset + width);
+    }
+    ip.swap(udp, udp + 2);
+    ip.swap(udp + 1, udp + 3);
 }
 
 /// Minimal DNS responder for the loopback and the virtual network tests.

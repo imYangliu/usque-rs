@@ -21,6 +21,8 @@ use crate::{
     transport::{status, Options, Session},
 };
 
+#[cfg(all(test, target_os = "linux"))]
+mod offline;
 #[cfg(feature = "netstack")]
 mod probe;
 #[cfg(feature = "netstack")]
