@@ -27,6 +27,28 @@ fn compatibility_flags_parse_before_or_after_the_command() {
             "-c",
             "/nonexistent-usque-file",
         ],
+        #[cfg(feature = "netstack")]
+        vec![
+            "socks",
+            "-p",
+            "1080",
+            "--udp-timeout",
+            "500ms",
+            "--always-reconnect",
+            "-c",
+            "/nonexistent-usque-file",
+        ],
+        #[cfg(feature = "netstack")]
+        vec![
+            "http-proxy",
+            "-m",
+            "1280",
+            "-S",
+            "-l",
+            "--system-dns",
+            "-c",
+            "/nonexistent-usque-file",
+        ],
         #[cfg(feature = "registration")]
         vec!["enroll", "-c", "/nonexistent-usque-file"],
         vec!["doctor", "--offline", "-c", "/nonexistent-usque-file"],

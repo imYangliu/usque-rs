@@ -4,6 +4,8 @@ mod datagram;
 pub mod icmp;
 #[cfg(feature = "l4")]
 pub mod l4;
+#[cfg(feature = "netstack")]
+pub mod netstack;
 pub mod packet;
 #[cfg(feature = "l4")]
 pub mod proxy;

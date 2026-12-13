@@ -28,7 +28,7 @@
 #[cfg(target_os = "linux")]
 mod tun_device;
 
-#[cfg(any(feature = "l4", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use anyhow::Context;
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -44,11 +44,11 @@ use usque_rs::{
 };
 
 #[cfg(feature = "l4")]
-use usque_rs::{
-    l4,
-    proxy::{self, Credentials, Mode, Settings},
-    transport::L4_SNI,
-};
+mod proxy_cli;
+#[cfg(feature = "l4")]
+use proxy_cli::{run_proxy, ProxyArgs};
+#[cfg(feature = "l4")]
+use usque_rs::proxy::Mode;
 #[cfg(feature = "registration")]
 use usque_rs::{register, tls::KeyType};
 
@@ -117,6 +117,12 @@ enum Commands {
     /// HTTP and HTTPS proxy via HTTP/3 CONNECT (default port 8000).
     #[command(name = "l4-http-proxy")]
     L4HttpProxy(ProxyArgs),
+    #[cfg(feature = "netstack")]
+    /// SOCKS5 TCP and UDP over a userspace IP tunnel (default port 1080).
+    Socks(proxy_cli::IpProxyArgs),
+    #[cfg(feature = "netstack")]
+    /// HTTP and HTTPS over a userspace IP tunnel (default port 8000).
+    HttpProxy(proxy_cli::IpProxyArgs),
     /// Print the client version.
     Version,
 }
@@ -172,103 +178,6 @@ impl Network {
         opts.validate()?;
         Ok(opts)
     }
-}
-
-#[cfg(feature = "l4")]
-#[derive(Args)]
-struct ProxyArgs {
-    #[command(flatten)]
-    net: Network,
-    #[arg(short, long, default_value = "127.0.0.1")]
-    bind: std::net::IpAddr,
-    #[arg(short, long,value_parser=clap::value_parser!(u16).range(1..))]
-    port: Option<u16>,
-    #[arg(short, long)]
-    username: Option<String>,
-    /// Prefer --password-file. Command-line passwords are visible in process listings.
-    #[arg(
-        short = 'w',
-        long,
-        conflicts_with = "password_file",
-        requires = "username"
-    )]
-    password: Option<String>,
-    #[arg(long, requires = "username")]
-    password_file: Option<std::path::PathBuf>,
-    /// Local DNS resolver IP. Repeat for multiple servers, or omit for system DNS.
-    #[arg(short = 'd', long, conflicts_with = "system_dns")]
-    dns: Vec<std::net::IpAddr>,
-    /// Use --local-dns=false to accept only numeric targets.
-    #[arg(short='l',long,num_args=0..=1,require_equals=true,default_missing_value="true",default_value="true",action=clap::ArgAction::Set)]
-    local_dns: bool,
-    /// Resolve names locally via the system resolver (default).
-    #[arg(long)]
-    system_dns: bool,
-    #[arg(short='t',long,default_value="2s",value_parser=duration)]
-    dns_timeout: Duration,
-    #[arg(long,default_value_t=256,value_parser=clap::value_parser!(u16).range(1..))]
-    max_connections: u16,
-}
-
-#[cfg(feature = "l4")]
-async fn run_proxy(cfg: &Config, args: ProxyArgs, mode: Mode, require_pq: bool) -> Result<()> {
-    use std::io::Read;
-    let opts = args.net.options(cfg, L4_SNI, require_pq)?;
-    let auth = if let Some(user) = args.username {
-        let pass = if let Some(path) = args.password_file {
-            let mut text = String::new();
-            std::fs::File::open(path)
-                .context("open password file")?
-                .take(258)
-                .read_to_string(&mut text)?;
-            ensure!(text.len() < 258, "password file too large");
-            text.trim_end_matches(['\n', '\r']).to_owned()
-        } else {
-            args.password
-                .context("supply --password-file or --password with --username")?
-        };
-        Some(Credentials::new(&user, &pass)?)
-    } else {
-        None
-    };
-    let (name, default_port) = match mode {
-        Mode::Socks => ("SOCKS5", 1080),
-        Mode::Http => ("HTTP", 8000),
-    };
-    let dns = if !args.local_dns {
-        ensure!(
-            args.dns.is_empty() && !args.system_dns,
-            "DNS selection conflicts with --local-dns=false"
-        );
-        proxy::Dns::NumericOnly
-    } else if args.dns.is_empty() {
-        proxy::Dns::System
-    } else {
-        let servers: Vec<_> = args
-            .dns
-            .into_iter()
-            .map(|ip| std::net::SocketAddr::new(ip, 53))
-            .collect();
-        proxy::Dns::custom(&servers, args.dns_timeout)?
-    };
-    let settings = Settings {
-        mode,
-        dns,
-        auth,
-        max_connections: usize::from(args.max_connections),
-        dns_timeout: args.dns_timeout,
-        connect_timeout: opts.connect_timeout,
-    };
-    settings.validate(args.bind)?;
-    let client = l4::Client::new(tls::prepare_tls_material(cfg)?, opts)?;
-    let listener =
-        tokio::net::TcpListener::bind((args.bind, args.port.unwrap_or(default_port))).await?;
-    log::info!(
-        "L4 {name} listening on {} (TCP only, {})",
-        listener.local_addr()?,
-        settings.dns.description()
-    );
-    proxy::serve(listener, client, settings, shutdown()).await
 }
 
 #[derive(Args)]
@@ -451,6 +360,15 @@ async fn main() -> Result<()> {
         Commands::L4HttpProxy(args) => {
             run_proxy(&Config::load(path)?, args, Mode::Http, cli.require_pq).await?;
         }
+        #[cfg(feature = "netstack")]
+        Commands::Socks(args) => {
+            proxy_cli::run_ip_proxy(&Config::load(path)?, args, Mode::Socks, cli.require_pq)
+                .await?;
+        }
+        #[cfg(feature = "netstack")]
+        Commands::HttpProxy(args) => {
+            proxy_cli::run_ip_proxy(&Config::load(path)?, args, Mode::Http, cli.require_pq).await?;
+        }
         Commands::NativeTun(args) => {
             let cfg = Config::load(path)?;
             let opts = args.net.options(&cfg, IP_SNI, cli.require_pq)?;
@@ -517,6 +435,7 @@ async fn run_tun(cfg: &Config, opts: Options, args: TunArgs) -> Result<()> {
         reconnect_delay: args.reconnect_delay,
         stats_period: args.stats_period,
         hooks: Some(Hooks {
+            mode: "nativetun",
             connect: args.on_connect,
             disconnect: args.on_disconnect,
             interface,

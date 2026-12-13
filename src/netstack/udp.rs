@@ -1,0 +1,104 @@
+use super::{SocketAddr, Stack};
+use hickory_resolver::net::runtime::{DnsUdpSocket, TokioTime};
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, RecvError, SendError, Socket};
+use std::{
+    io,
+    task::{Context, Poll},
+};
+
+pub struct Udp {
+    stack: Stack,
+    handle: SocketHandle,
+    port: u16,
+}
+
+impl Stack {
+    pub fn udp(&self, port: u16) -> io::Result<Udp> {
+        let mut state = self.state();
+        let port = state.udp_ports.reserve(port)?;
+        let buffer = || {
+            PacketBuffer::new(
+                vec![PacketMetadata::EMPTY; 16],
+                vec![0; state.mtu.clamp(4096, 65535) * 4],
+            )
+        };
+        let mut socket = Socket::new(buffer(), buffer());
+        if socket.bind(port).is_err() {
+            state.udp_ports.release(port);
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        let handle = state.sockets.add(socket);
+        Ok(Udp {
+            stack: self.clone(),
+            handle,
+            port,
+        })
+    }
+}
+
+impl DnsUdpSocket for Udp {
+    type Time = TokioTime;
+
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        target: SocketAddr,
+    ) -> Poll<io::Result<usize>> {
+        let mut state = self.stack.state();
+        state.check(target)?;
+        let overhead = if target.is_ipv4() { 28 } else { 48 };
+        if buf.len() > state.mtu - overhead {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let socket = state.sockets.get_mut::<Socket>(self.handle);
+        match socket.send_slice(buf, target) {
+            Ok(()) => {
+                state.wake();
+                Poll::Ready(Ok(buf.len()))
+            }
+            Err(SendError::BufferFull) => {
+                socket.register_send_waker(cx.waker());
+                Poll::Pending
+            }
+            Err(SendError::Unaddressable) => Poll::Ready(Err(io::ErrorKind::InvalidInput.into())),
+        }
+    }
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        let mut state = self.stack.state();
+        let socket = state.sockets.get_mut::<Socket>(self.handle);
+        match socket.recv_slice(buf) {
+            Ok((n, meta)) => Poll::Ready(Ok((
+                n,
+                SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port),
+            ))),
+            Err(RecvError::Exhausted) => {
+                socket.register_recv_waker(cx.waker());
+                Poll::Pending
+            }
+            Err(RecvError::Truncated) => Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
+        }
+    }
+}
+impl Drop for Udp {
+    fn drop(&mut self) {
+        let mut state = self.stack.state();
+        // A short-lived DNS socket may be dropped immediately after send_to.
+        // Dispatch its queued packets before releasing the socket.
+        while state.sockets.get::<Socket>(self.handle).send_queue() > 0 {
+            let queued = state.outbound.len();
+            state.egress();
+            if state.outbound.len() == queued {
+                break;
+            }
+        }
+        state.sockets.remove(self.handle);
+        state.udp_ports.release(self.port);
+        state.wake();
+    }
+}

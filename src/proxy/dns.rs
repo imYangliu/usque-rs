@@ -3,8 +3,8 @@
 use anyhow::{ensure, Result};
 use hickory_resolver::{
     config::{LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig},
-    net::runtime::TokioRuntimeProvider,
-    TokioResolver,
+    net::runtime::{RuntimeProvider, TokioRuntimeProvider},
+    Resolver, TokioResolver,
 };
 use std::{io, net::SocketAddr, time::Duration};
 
@@ -13,11 +13,38 @@ pub enum Dns {
     #[default]
     System,
     Servers(Box<TokioResolver>),
+    #[cfg(feature = "netstack")]
+    Tunnel(Box<Resolver<crate::netstack::TunnelRuntime>>),
     NumericOnly,
 }
 
 impl Dns {
     pub fn custom(servers: &[SocketAddr], deadline: Duration) -> Result<Self> {
+        Ok(Self::Servers(Box::new(Self::build(
+            TokioRuntimeProvider::default(),
+            servers,
+            deadline,
+        )?)))
+    }
+
+    #[cfg(feature = "netstack")]
+    pub fn tunnel(
+        stack: crate::netstack::Stack,
+        servers: &[SocketAddr],
+        deadline: Duration,
+    ) -> Result<Self> {
+        Ok(Self::Tunnel(Box::new(Self::build(
+            crate::netstack::TunnelRuntime::new(stack),
+            servers,
+            deadline,
+        )?)))
+    }
+
+    fn build<P: RuntimeProvider>(
+        provider: P,
+        servers: &[SocketAddr],
+        deadline: Duration,
+    ) -> Result<Resolver<P>> {
         ensure!(
             !servers.is_empty() && servers.iter().all(|s| s.port() != 0),
             "expected valid DNS servers"
@@ -34,38 +61,49 @@ impl Dns {
                 })
                 .collect(),
         );
-        let mut builder =
-            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+        let mut builder = Resolver::builder_with_config(config, provider);
         let opts = builder.options_mut();
         opts.timeout = deadline;
         opts.use_hosts_file = ResolveHosts::Never;
         opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
         opts.cache_size = 128;
         opts.attempts = 1;
-        Ok(Self::Servers(Box::new(builder.build()?)))
+        Ok(builder.build()?)
     }
 
     pub fn description(&self) -> &'static str {
         match self {
             Self::System => "local system DNS",
             Self::Servers(_) => "custom local DNS",
+            #[cfg(feature = "netstack")]
+            Self::Tunnel(_) => "tunneled DNS",
             Self::NumericOnly => "numeric targets only",
         }
     }
 
-    pub(super) async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub(crate) async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         match self {
             Self::NumericOnly => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             Self::System => Ok(tokio::net::lookup_host((host, port)).await?.collect()),
-            Self::Servers(resolver) => Ok(resolver
-                .lookup_ip(host)
-                .await
-                .map_err(io::Error::other)?
-                .iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect()),
+            Self::Servers(resolver) => lookup(resolver, host, port).await,
+            #[cfg(feature = "netstack")]
+            Self::Tunnel(resolver) => lookup(resolver, host, port).await,
         }
     }
+}
+
+async fn lookup<P: RuntimeProvider>(
+    resolver: &Resolver<P>,
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
+    Ok(resolver
+        .lookup_ip(host)
+        .await
+        .map_err(io::Error::other)?
+        .iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
 }
 
 #[cfg(test)]

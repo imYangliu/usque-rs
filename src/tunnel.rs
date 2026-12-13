@@ -391,6 +391,7 @@ impl Default for TunnelOptions {
 }
 
 pub struct Hooks {
+    pub mode: &'static str,
     pub connect: Option<std::path::PathBuf>,
     pub disconnect: Option<std::path::PathBuf>,
     pub interface: String,
@@ -420,7 +421,7 @@ impl Hooks {
                     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 )
                 .env("USQUE_EVENT", event)
-                .env("USQUE_MODE", "nativetun")
+                .env("USQUE_MODE", self.mode)
                 .env("USQUE_IPV4", &self.ipv4)
                 .env("USQUE_IPV6", &self.ipv6)
                 .env("USQUE_IFACE", &self.interface)

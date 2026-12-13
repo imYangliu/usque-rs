@@ -22,7 +22,13 @@ async fn reply(s: &mut TcpStream, code: u8) -> io::Result<()> {
     s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
-async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<(String, u16)>> {
+enum Request {
+    Connect(String, u16),
+    #[cfg(feature = "netstack")]
+    Associate(u16),
+}
+
+async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<Request>> {
     if s.read_u8().await? != 5 {
         return Ok(None);
     }
@@ -49,7 +55,7 @@ async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<(Strin
         reply(s, 1).await?;
         return Ok(None);
     }
-    if header[1] != 1 {
+    if header[1] != 1 && !(header[1] == 3 && dialer.client.supports_udp()) {
         reply(s, 7).await?;
         return Ok(None);
     }
@@ -62,13 +68,22 @@ async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<(Strin
             return Ok(None);
         }
     };
-    Ok(Some((host, s.read_u16().await?)))
+    let port = s.read_u16().await?;
+    #[cfg(feature = "netstack")]
+    if header[1] == 3 {
+        return Ok(Some(Request::Associate(port)));
+    }
+    Ok(Some(Request::Connect(host, port)))
 }
 
 pub(super) async fn handle(mut s: TcpStream, dialer: Dialer) -> anyhow::Result<()> {
-    let Some((host, port)) = timeout(Duration::from_secs(10), request(&mut s, &dialer)).await??
-    else {
+    let Some(request) = timeout(Duration::from_secs(10), request(&mut s, &dialer)).await?? else {
         return Ok(());
+    };
+    let (host, port) = match request {
+        Request::Connect(host, port) => (host, port),
+        #[cfg(feature = "netstack")]
+        Request::Associate(port) => return super::udp::relay(s, dialer, port).await,
     };
     match dialer.connect(&host, port).await {
         Ok(mut remote) => {
@@ -77,6 +92,8 @@ pub(super) async fn handle(mut s: TcpStream, dialer: Dialer) -> anyhow::Result<(
         }
         Err(e) => {
             let code = match e.kind() {
+                io::ErrorKind::PermissionDenied => 2,
+                io::ErrorKind::NetworkUnreachable => 3,
                 io::ErrorKind::InvalidInput => 8,
                 io::ErrorKind::ConnectionRefused => 5,
                 io::ErrorKind::TimedOut => 6,

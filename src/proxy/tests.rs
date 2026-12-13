@@ -1,4 +1,5 @@
 use super::*;
+use crate::l4::Client;
 use crate::test_peer::Peer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;

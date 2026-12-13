@@ -1,13 +1,16 @@
-//! Local L4 listeners. Only DNS (when a name was supplied) is resolved
-//! locally. Every target connection, including plain HTTP, goes over MASQUE.
+//! SOCKS5 and HTTP/1 listeners for direct HTTP/3 streams and userspace IP.
+mod backend;
+pub use backend::Backend;
+use backend::Stream;
 mod dns;
 mod http;
+#[cfg(feature = "netstack")]
+mod udp;
 pub use dns::Dns;
 mod socks;
 #[cfg(test)]
 mod tests;
 
-use crate::l4::{Client, Stream};
 use anyhow::{ensure, Result};
 use boring::sha::sha256;
 use std::{
@@ -55,6 +58,7 @@ pub struct Settings {
     pub auth: Option<Credentials>,
     pub max_connections: usize,
     pub dns: Dns,
+    pub udp_timeout: Duration,
     pub dns_timeout: Duration,
     pub connect_timeout: Duration,
 }
@@ -66,6 +70,7 @@ impl Default for Settings {
             auth: None,
             max_connections: 256,
             dns: Dns::System,
+            udp_timeout: Duration::from_secs(60),
             dns_timeout: Duration::from_secs(2),
             connect_timeout: Duration::from_secs(15),
         }
@@ -92,7 +97,7 @@ impl Settings {
 
 #[derive(Clone)]
 struct Dialer {
-    client: Client,
+    client: Backend,
     cfg: Arc<Settings>,
 }
 
@@ -101,12 +106,12 @@ fn invalid_target() -> io::Error {
 }
 
 impl Dialer {
-    async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if port == 0 {
             return Err(invalid_target());
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return self.client.connect(SocketAddr::new(ip, port)).await;
+            return Ok(vec![SocketAddr::new(ip, port)]);
         }
         if host.len() > 254
             || host.strip_suffix('.').unwrap_or(host).split('.').any(|s| {
@@ -119,11 +124,15 @@ impl Dialer {
         {
             return Err(invalid_target());
         }
+        let mut addresses: Vec<_> =
+            timeout(self.cfg.dns_timeout, self.cfg.dns.lookup(host, port)).await??;
+        addresses.sort_by_key(SocketAddr::is_ipv6);
+        addresses.dedup();
+        Ok(addresses)
+    }
+    async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
         timeout(self.cfg.connect_timeout, async {
-            let mut addresses: Vec<_> =
-                timeout(self.cfg.dns_timeout, self.cfg.dns.lookup(host, port)).await??;
-            addresses.sort_by_key(SocketAddr::is_ipv6);
-            addresses.dedup();
+            let addresses = self.resolve(host, port).await?;
             let mut err = io::Error::from(io::ErrorKind::NotFound);
             for addr in addresses.into_iter().take(4) {
                 match self.client.connect(addr).await {
@@ -139,14 +148,14 @@ impl Dialer {
 
 pub async fn serve(
     listener: TcpListener,
-    client: Client,
+    client: impl Into<Backend>,
     settings: Settings,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     settings.validate(listener.local_addr()?.ip())?;
     let cfg = Arc::new(settings);
     let dialer = Dialer {
-        client,
+        client: client.into(),
         cfg: cfg.clone(),
     };
     let forward = http::forwarder(dialer.clone());
