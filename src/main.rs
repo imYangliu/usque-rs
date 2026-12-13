@@ -28,19 +28,29 @@
 #[cfg(target_os = "linux")]
 mod tun_device;
 
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(any(feature = "l4", target_os = "linux"))]
+use anyhow::Context;
+use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
-use std::{path::Path, time::Duration};
+#[cfg(feature = "registration")]
+use std::path::Path;
+use std::time::Duration;
 use usque_rs::{
     config::Config,
-    l4,
-    proxy::{self, Credentials, Mode, Settings},
-    register,
-    tls::{self, KeyType},
-    transport::{Options, IP_SNI, L4_SNI},
+    tls,
+    transport::{Options, IP_SNI},
     tunnel::Tunnel,
 };
+
+#[cfg(feature = "l4")]
+use usque_rs::{
+    l4,
+    proxy::{self, Credentials, Mode, Settings},
+    transport::L4_SNI,
+};
+#[cfg(feature = "registration")]
+use usque_rs::{register, tls::KeyType};
 
 #[derive(Parser)]
 #[command(name = "usque-rs", version, about = "Unofficial WARP MASQUE client")]
@@ -56,6 +66,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(feature = "registration")]
     /// Register a device after accepting the Cloudflare terms.
     Register {
         #[arg(short, long, default_value = "en_US")]
@@ -71,6 +82,7 @@ enum Commands {
         #[arg(long, value_enum, default_value = "secp256r1")]
         key_type: KeyType,
     },
+    #[cfg(feature = "registration")]
     /// Refresh an existing device. Its key is reused unless -r is given.
     Enroll {
         #[arg(short, long)]
@@ -97,9 +109,11 @@ enum Commands {
     /// Create a Linux TUN interface without changing host routes.
     #[command(name = "nativetun")]
     NativeTun(TunArgs),
+    #[cfg(feature = "l4")]
     /// TCP-only SOCKS5 via HTTP/3 CONNECT (default port 1080).
     #[command(name = "l4-socks")]
     L4Socks(ProxyArgs),
+    #[cfg(feature = "l4")]
     /// HTTP and HTTPS proxy via HTTP/3 CONNECT (default port 8000).
     #[command(name = "l4-http-proxy")]
     L4HttpProxy(ProxyArgs),
@@ -160,6 +174,7 @@ impl Network {
     }
 }
 
+#[cfg(feature = "l4")]
 #[derive(Args)]
 struct ProxyArgs {
     #[command(flatten)]
@@ -189,6 +204,7 @@ struct ProxyArgs {
     max_connections: u16,
 }
 
+#[cfg(feature = "l4")]
 async fn run_proxy(cfg: &Config, args: ProxyArgs, mode: Mode, require_pq: bool) -> Result<()> {
     use std::io::Read;
     let opts = args.net.options(cfg, L4_SNI, require_pq)?;
@@ -263,6 +279,7 @@ struct TunArgs {
     on_disconnect: Option<std::path::PathBuf>,
 }
 
+#[cfg(feature = "registration")]
 fn confirm(question: &str) -> Result<bool> {
     eprint!("{question} [y/N] ");
     let mut response = String::new();
@@ -277,6 +294,7 @@ async fn main() -> Result<()> {
     let path = &cli.config;
     match cli.command {
         Commands::Version => println!("usque-rs {}", env!("CARGO_PKG_VERSION")),
+        #[cfg(feature = "registration")]
         Commands::Register {
             locale,
             model,
@@ -291,7 +309,7 @@ async fn main() -> Result<()> {
             if !accept_tos
                 && !confirm("Accept https://www.cloudflare.com/application/terms/ to register?")?
             {
-                bail!("terms not accepted");
+                anyhow::bail!("terms not accepted");
             }
             let key = key_type.generate()?;
             let account = register::register(&model, &locale, jwt.as_deref()).await?;
@@ -311,6 +329,7 @@ async fn main() -> Result<()> {
             cfg.save(path)?;
             log::info!("saved device configuration to {path}");
         }
+        #[cfg(feature = "registration")]
         Commands::Enroll {
             name,
             regen_key,
@@ -380,9 +399,11 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "l4")]
         Commands::L4Socks(args) => {
             run_proxy(&Config::load(path)?, args, Mode::Socks, cli.require_pq).await?;
         }
+        #[cfg(feature = "l4")]
         Commands::L4HttpProxy(args) => {
             run_proxy(&Config::load(path)?, args, Mode::Http, cli.require_pq).await?;
         }
@@ -402,14 +423,14 @@ async fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = opts;
-                bail!("nativetun requires Linux");
+                anyhow::bail!("nativetun requires Linux");
             }
         }
     }
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "l4", target_os = "linux")))]
 async fn shutdown() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("register SIGTERM");
@@ -418,7 +439,7 @@ async fn shutdown() {
         _=tokio::signal::ctrl_c()=>{},
     }
 }
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "l4"))]
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }

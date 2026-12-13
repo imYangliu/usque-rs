@@ -2,9 +2,12 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "registration")]
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
+#[cfg(feature = "registration")]
 use crate::register::AccountData;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -24,6 +27,7 @@ pub struct Config {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[cfg(feature = "registration")]
 fn address(value: &str) -> Result<IpAddr> {
     value
         .parse::<IpAddr>()
@@ -77,6 +81,7 @@ impl Config {
         Ok(())
     }
 
+    #[cfg(feature = "registration")]
     pub fn from_account_data(
         account: &AccountData,
         token: &str,
@@ -171,6 +176,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "registration")]
     #[test]
     fn enrollment_preserves_endpoint_addresses_and_rejects_missing_peers() {
         let mut data: AccountData = serde_json::from_value(json!({

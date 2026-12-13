@@ -2,9 +2,12 @@
 pub mod config;
 mod datagram;
 pub mod icmp;
+#[cfg(feature = "l4")]
 pub mod l4;
 pub mod packet;
+#[cfg(feature = "l4")]
 pub mod proxy;
+#[cfg(feature = "registration")]
 pub mod register;
 #[cfg(test)]
 mod test_peer;

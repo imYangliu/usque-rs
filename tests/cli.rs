@@ -27,8 +27,10 @@ fn compatibility_flags_parse_before_or_after_the_command() {
             "-c",
             "/nonexistent-usque-file",
         ],
+        #[cfg(feature = "registration")]
         vec!["enroll", "-c", "/nonexistent-usque-file"],
         vec!["doctor", "--offline", "-c", "/nonexistent-usque-file"],
+        #[cfg(feature = "l4")]
         vec![
             "l4-socks",
             "-b",
@@ -39,6 +41,7 @@ fn compatibility_flags_parse_before_or_after_the_command() {
             "-c",
             "/nonexistent-usque-file",
         ],
+        #[cfg(feature = "l4")]
         vec![
             "l4-http-proxy",
             "-u",
@@ -56,4 +59,13 @@ fn compatibility_flags_parse_before_or_after_the_command() {
             "{out:?}"
         );
     }
+}
+
+#[test]
+fn help_matches_the_selected_features() {
+    let out = cli().arg("--help").output().unwrap();
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("nativetun") && help.contains("doctor"));
+    assert_eq!(help.contains("l4-socks"), cfg!(feature = "l4"));
+    assert_eq!(help.contains("register"), cfg!(feature = "registration"));
 }
