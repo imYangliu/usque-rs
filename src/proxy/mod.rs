@@ -155,19 +155,42 @@ impl Dialer {
         }
         Ok(targets)
     }
+    /// Stagger alternate targets, with at most two dials per client. Drop
+    /// losing requests before sending data. DNS shares the same deadline.
     async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
-        timeout(self.cfg.connect_timeout, async {
+        let deadline = tokio::time::Instant::now() + self.cfg.connect_timeout;
+        tokio::time::timeout_at(deadline, async {
             let addresses = self.resolve(host, port).await?;
-            let mut err = io::Error::from(io::ErrorKind::NotFound);
-            for addr in addresses {
-                match self.client.connect(addr).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => err = e,
+            if let [addr]=addresses.as_slice() {
+                return self.client.connect(*addr).await;
+            }
+            let mut err=io::Error::from(io::ErrorKind::NotFound);
+            let mut pending=JoinSet::new();
+            let mut addresses=addresses.into_iter();
+            let mut stagger=Duration::ZERO;
+            loop {
+                let delay=async{if !stagger.is_zero(){tokio::time::sleep(stagger).await;}};
+                tokio::select! {
+                    biased;
+                    Some(result) = pending.join_next(), if !pending.is_empty() => {
+                        match result.map_err(io::Error::other)? {
+                            Ok(stream) => return Ok(stream),
+                            Err(e) => err = e,
+                        }
+                        stagger = Duration::ZERO;
+                    }
+                    () = delay, if addresses.len() != 0 && pending.len() < 2 => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let budget = if addresses.len() > 2 { remaining / 2 } else { remaining };
+                        let addr = addresses.next().unwrap();
+                        let client = self.client.clone();
+                        pending.spawn(async move { timeout(budget, client.connect(addr)).await? });
+                        stagger = Duration::from_millis(250).min(remaining / 4);
+                    }
+                    else => return Err(err),
                 }
             }
-            Err(err)
-        })
-        .await?
+        }).await?
     }
 }
 

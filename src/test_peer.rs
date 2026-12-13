@@ -143,7 +143,14 @@ impl Peer {
                                 }) {
                                     h3.send_goaway(conn, id + 4)?;
                                 }
+                                let silent = list.iter().any(|h| {
+                                    h.name() == b":authority"
+                                        && h.value().starts_with(b"192.0.2.201:")
+                                });
                                 tx.send(list).unwrap();
+                                if silent {
+                                    continue;
+                                }
                                 headers.insert(id, refused);
                             }
                             Ok((id, h3::Event::Data)) => {

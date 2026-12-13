@@ -138,6 +138,14 @@ fn duration(s: &str) -> Result<Duration, String> {
     Ok(d)
 }
 
+fn payload_cap(s: &str) -> Result<u16, String> {
+    match s.parse::<u16>() {
+        Ok(0) => Ok(1452),
+        Ok(cap @ 1350..=16383) => Ok(cap),
+        _ => Err("expected 0 (automatic) or a UDP payload size of 1350–16383".into()),
+    }
+}
+
 #[derive(Args)]
 struct Network {
     #[arg(short='P',long,default_value_t=443,value_parser=clap::value_parser!(u16).range(1..))]
@@ -154,8 +162,8 @@ struct Network {
     idle_timeout: Duration,
     #[arg(long,default_value="15s",value_parser=duration)]
     connect_timeout: Duration,
-    /// Maximum UDP payload to probe. Go's -i is a compatibility alias for this cap.
-    #[arg(short='i',long,visible_alias="initial-packet-size",default_value_t=1452,value_parser=clap::value_parser!(u16).range(1350..=16383))]
+    /// Maximum UDP payload to probe, 0 selects 1452. Go's -i sets this cap here.
+    #[arg(short='i',long,visible_alias="initial-packet-size",default_value_t=1452,value_parser=payload_cap)]
     max_udp_payload: u16,
     /// Use a fixed UDP payload limit.
     #[arg(long)]

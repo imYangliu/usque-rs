@@ -31,13 +31,13 @@ pub(super) struct ProxyArgs {
     password: Option<String>,
     #[arg(long, requires = "username")]
     password_file: Option<std::path::PathBuf>,
-    /// DNS server IP (repeatable).
+    /// DNS server IP (repeatable). Defaults to Quad9.
     #[arg(short = 'd', long, conflicts_with = "system_dns")]
     dns: Vec<std::net::IpAddr>,
     /// Resolve locally. L4 defaults to local DNS and IP tunnel modes to tunneled DNS.
     #[arg(short='l',long,num_args=0..=1,require_equals=true,default_missing_value="true",action=clap::ArgAction::Set)]
     local_dns: Option<bool>,
-    /// Use the host resolver, outside the IP tunnel.
+    /// Use the host resolver. Also supply -l in userspace IP modes.
     #[arg(long)]
     system_dns: bool,
     #[arg(short='t',long,default_value="2s",value_parser=duration)]
@@ -46,15 +46,31 @@ pub(super) struct ProxyArgs {
     max_connections: u16,
 }
 
-fn servers(args: &ProxyArgs) -> Vec<SocketAddr> {
-    args.dns.iter().map(|ip| SocketAddr::new(*ip, 53)).collect()
+fn servers(args: &ProxyArgs, v4: bool, v6: bool) -> Result<Vec<SocketAddr>> {
+    if !args.dns.is_empty() {
+        return Ok(args.dns.iter().map(|ip| SocketAddr::new(*ip, 53)).collect());
+    }
+    let mut defaults = Vec::new();
+    if v4 {
+        defaults.extend([
+            SocketAddr::from(([9, 9, 9, 9], 53)),
+            SocketAddr::from(([149, 112, 112, 112], 53)),
+        ]);
+    }
+    if v6 {
+        defaults.extend([
+            "[2620:fe::fe]:53".parse::<SocketAddr>()?,
+            "[2620:fe::9]:53".parse()?,
+        ]);
+    }
+    Ok(defaults)
 }
 
 fn local(args: &ProxyArgs) -> Result<Dns> {
-    if args.dns.is_empty() {
+    if args.system_dns {
         Ok(Dns::System)
     } else {
-        Dns::custom(&servers(args), args.dns_timeout)
+        Dns::custom(&servers(args, true, true)?, args.dns_timeout)
     }
 }
 
@@ -161,26 +177,12 @@ pub(super) async fn run_ip_proxy(
     )?;
     let dns = if common.system_dns || common.local_dns == Some(true) {
         ensure!(
-            common.local_dns != Some(false),
-            "--local-dns=false conflicts with --system-dns"
+            common.local_dns == Some(true),
+            "add -l to use --system-dns outside the IP tunnel"
         );
         local(&common)?
     } else {
-        let mut hosts = servers(&common);
-        if hosts.is_empty() {
-            if v4 {
-                hosts.extend([
-                    SocketAddr::from(([9, 9, 9, 9], 53)),
-                    SocketAddr::from(([149, 112, 112, 112], 53)),
-                ]);
-            }
-            if v6 {
-                hosts.extend([
-                    "[2620:fe::fe]:53".parse::<SocketAddr>()?,
-                    "[2620:fe::9]:53".parse()?,
-                ]);
-            }
-        }
+        let hosts = servers(&common, v4, v6)?;
         ensure!(
             hosts.iter().all(|x| if x.is_ipv4() { v4 } else { v6 }),
             "a DNS server requires a disabled address family"

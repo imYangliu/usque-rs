@@ -193,3 +193,45 @@ async fn plain_http_does_not_pin_a_socket_per_visited_origin() -> anyhow::Result
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_silent_first_target_does_not_use_the_entire_connection_deadline() -> anyhow::Result<()> {
+    use tokio::net::UdpSocket;
+    let server = UdpSocket::bind("127.0.0.1:0").await?;
+    let dns = Dns::custom(&[server.local_addr()?], Duration::from_secs(1))?;
+    let echo = tokio::spawn(async move {
+        let mut query = [0; 1500];
+        let records = ["192.0.2.201", "2001:db8::42"].map(|s| s.parse().unwrap());
+        for _ in 0..2 {
+            let (n, from) = server.recv_from(&mut query).await?;
+            server
+                .send_to(
+                    &crate::test_peer::dns_reply(&query[..n], &records, false),
+                    from,
+                )
+                .await?;
+        }
+        anyhow::Ok(())
+    });
+    let peer = Peer::start(true, false).await?;
+    let dialer = Dialer {
+        client: Client::new(peer.tls.clone(), peer.options.clone())?.into(),
+        cfg: Arc::new(Settings {
+            dns,
+            connect_timeout: Duration::from_secs(3),
+            ..Settings::default()
+        }),
+    };
+    let mut stream = timeout(
+        Duration::from_millis(1200),
+        dialer.connect("example.org.", 443),
+    )
+    .await??;
+    assert_eq!(peer.requests.len(), 2);
+    stream.write_all(b"v6").await?;
+    let mut reply = [0; 2];
+    timeout(Duration::from_secs(1), stream.read_exact(&mut reply)).await??;
+    assert_eq!(&reply, b"v6");
+    echo.await??;
+    Ok(())
+}
