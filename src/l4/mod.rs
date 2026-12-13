@@ -1,5 +1,5 @@
 //! One lazy HTTP/3 connection per client. Each TCP target has its own
-//! flow-controlled CONNECT stream. Only the driver touches the QUIC state.
+//! flow-controlled CONNECT stream. Only its driver touches QUIC state.
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -9,29 +9,36 @@ use crate::{
     transport::{status, Options, Session},
 };
 use quiche::h3;
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, future::poll_fn, io, net::SocketAddr, sync::Arc, task::Poll,
+    time::Duration,
+};
 pub use stream::Stream;
 use tokio::{
     sync::{mpsc, oneshot, Notify},
+    task::JoinSet,
     time::timeout,
 };
+
+const MAX_DRAINING: usize = 4;
+const MAX_PENDING_RESETS: usize = 256;
 
 #[derive(Clone)]
 pub struct Client {
     requests: mpsc::Sender<Request>,
-    wake: Arc<Notify>,
     timeout: Duration,
 }
 
+type Reply = oneshot::Sender<io::Result<Stream>>;
+
 struct Request {
     addr: SocketAddr,
-    reply: oneshot::Sender<io::Result<()>>,
-    pump: stream::Pump,
+    reply: Reply,
 }
 
-struct Active {
-    reply: Option<oneshot::Sender<io::Result<()>>>,
-    pump: stream::Pump,
+enum Active {
+    Waiting(Reply),
+    Open(stream::Pump),
 }
 
 fn disconnected() -> io::Error {
@@ -43,65 +50,271 @@ impl Client {
     pub fn new(tls: TlsMaterial, opts: Options) -> anyhow::Result<Self> {
         opts.validate()?;
         let (requests, rx) = mpsc::channel(128);
-        let wake = Arc::new(Notify::new());
         let timeout = opts.connect_timeout;
-        tokio::spawn(driver(tls, opts, rx, wake.clone()));
-        Ok(Self {
-            requests,
-            wake,
-            timeout,
-        })
+        tokio::spawn(driver(tls, opts, rx));
+        Ok(Self { requests, timeout })
     }
 
     /// Only return a stream after the peer has accepted the CONNECT request.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Stream> {
-        if addr.port() == 0 {
+        if addr.port() == 0 || !crate::config::unicast(addr.ip()) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         timeout(self.timeout, async {
-            let (stream, pump) = stream::pair(self.clone());
             let (reply, result) = oneshot::channel();
             self.requests
-                .send(Request { addr, reply, pump })
+                .send(Request { addr, reply })
                 .await
                 .map_err(|_| disconnected())?;
-            result.await.map_err(|_| disconnected())??;
-            Ok(stream)
+            result.await.map_err(|_| disconnected())?
         })
         .await?
     }
 }
 
-async fn driver(
-    tls: TlsMaterial,
-    opts: Options,
-    mut requests: mpsc::Receiver<Request>,
-    wake: Arc<Notify>,
-) {
-    while let Some(first) = requests.recv().await {
+async fn driver(tls: TlsMaterial, opts: Options, mut requests: mpsc::Receiver<Request>) {
+    let mut draining = JoinSet::new();
+    let mut next = None;
+    loop {
+        // Retired sessions continue to pump their own streams. Bound them
+        // even if the peer sends GOAWAY immediately on every connection.
+        while draining.len() >= MAX_DRAINING {
+            draining.join_next().await;
+        }
+        while draining.try_join_next().is_some() {}
+        let first = match next.take() {
+            Some(pending) => pending,
+            None => match requests.recv().await {
+                Some(r) => r,
+                None => break,
+            },
+        };
         if first.reply.is_closed() {
             continue;
         }
-        let mut session = match Session::connect(&tls, &opts, false).await {
+        let session = match Session::connect(&tls, &opts, false).await {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("L4 handshake failed: {e:#}");
                 let _ = first.reply.send(Err(disconnected()));
-                // Fail peers waiting for this same handshake, without serial retries.
-                while let Ok(r) = requests.try_recv() {
-                    let _ = r.reply.send(Err(disconnected()));
+                // Only fail the requests already waiting on this handshake.
+                for _ in 0..requests.len() {
+                    if let Ok(r) = requests.try_recv() {
+                        let _ = r.reply.send(Err(disconnected()));
+                    }
                 }
                 continue;
             }
         };
-        if let Err(e) = serve(&mut session, &mut requests, &wake, first).await {
-            log::warn!("L4 session ended: {e:#}");
+        let mut worker = Worker::new(session);
+        next = Some(first);
+        // Only a request not submitted to quiche may move to another
+        // connection. Never replay accepted streams or their payload.
+        match worker.accept(&mut requests, &mut next).await {
+            Ok(()) if !worker.streams.is_empty() => {
+                draining.spawn(worker.drain());
+            }
+            result => {
+                if let Err(e) = result {
+                    log::warn!("L4 session ended: {e:#}");
+                }
+                worker.session.wire.close().await;
+            }
         }
-        session.wire.close().await;
+    }
+    while draining.join_next().await.is_some() {}
+}
+
+struct Worker {
+    session: Session,
+    streams: HashMap<u64, Active>,
+    resets: Vec<u64>,
+    wake: Arc<Notify>,
+    retiring: bool,
+}
+
+impl Worker {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            streams: HashMap::new(),
+            resets: Vec::new(),
+            wake: Arc::new(Notify::new()),
+            retiring: false,
+        }
+    }
+
+    async fn accept(
+        &mut self,
+        requests: &mut mpsc::Receiver<Request>,
+        next: &mut Option<Request>,
+    ) -> anyhow::Result<()> {
+        loop {
+            self.pump()?;
+            if self.retiring {
+                return Ok(());
+            }
+            if let Some(r) = next.take().filter(|r| !r.reply.is_closed()) {
+                *next = self.submit(r);
+            }
+            self.session.wire.flush().await?;
+            tokio::select! {
+                result=self.wait()=>result?,
+                incoming=requests.recv(),if next.is_none()=>{
+                    let Some(r)=incoming else {return Ok(())};
+                    *next=Some(r);
+                }
+            }
+        }
+    }
+
+    async fn drain(mut self) {
+        let result = async {
+            while !self.streams.is_empty() {
+                self.session.wire.flush().await?;
+                self.wait().await?;
+                self.pump()?;
+            }
+            self.session.wire.flush().await
+        }
+        .await;
+        if let Err(e) = result {
+            log::debug!("retired L4 session ended: {e:#}");
+        }
+        self.session.wire.close().await;
+    }
+
+    async fn wait(&mut self) -> anyhow::Result<()> {
+        let cancelled = poll_fn(|cx| {
+            for stream in self.streams.values_mut() {
+                if let Active::Waiting(reply) = stream {
+                    if reply.poll_closed(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                }
+            }
+            Poll::Pending
+        });
+        tokio::select! {
+            result=self.session.wire.wait()=>result,
+            ()=self.wake.notified()=>Ok(()),
+            ()=cancelled=>Ok(()),
+        }
+    }
+
+    fn submit(&mut self, r: Request) -> Option<Request> {
+        let headers = [
+            h3::Header::new(b":method", b"CONNECT"),
+            h3::Header::new(b":authority", r.addr.to_string().as_bytes()),
+        ];
+        match self
+            .session
+            .h3
+            .send_request(&mut self.session.wire.conn, &headers, false)
+        {
+            Ok(id) => {
+                self.streams.insert(id, Active::Waiting(r.reply));
+            }
+            Err(
+                h3::Error::StreamBlocked | h3::Error::TransportError(quiche::Error::StreamLimit),
+            ) => return Some(r),
+            Err(e) => {
+                let _ = r.reply.send(Err(io::Error::other(e)));
+            }
+        }
+        None
+    }
+
+    fn pump(&mut self) -> anyhow::Result<()> {
+        loop {
+            match self.session.h3.poll(&mut self.session.wire.conn) {
+                Ok((cutoff, h3::Event::GoAway)) => {
+                    self.retiring = true;
+                    self.streams.retain(|&id, _| {
+                        if id < cutoff {
+                            return true;
+                        }
+                        reset(&mut self.session, id, &mut self.resets);
+                        false
+                    });
+                }
+                Ok((id, event)) => {
+                    let Some(active) = self.streams.get_mut(&id) else {
+                        continue;
+                    };
+                    match (active, event) {
+                        (Active::Waiting(_), h3::Event::Headers { list, .. }) => {
+                            let code = status(&list).ok();
+                            if code.is_some_and(|s| (100..200).contains(&s)) {
+                                continue;
+                            }
+                            if let Some(Active::Waiting(reply)) = self.streams.remove(&id) {
+                                if let Some(pump) = accept_stream(reply, code, &self.wake) {
+                                    self.streams.insert(id, Active::Open(pump));
+                                    continue;
+                                }
+                            }
+                        }
+                        (Active::Open(pump), h3::Event::Data) => {
+                            pump.readable = true;
+                            continue;
+                        }
+                        (Active::Open(pump), h3::Event::Finished) => {
+                            pump.finished = true;
+                            continue;
+                        }
+                        (_, h3::Event::Reset(_) | h3::Event::Data | h3::Event::Finished) => {
+                            self.streams.remove(&id);
+                        }
+                        _ => continue,
+                    }
+                    reset(&mut self.session, id, &mut self.resets);
+                }
+                Err(h3::Error::Done) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.streams.retain(|&id, active| {
+            match active {
+                Active::Waiting(reply) if !reply.is_closed() => return true,
+                Active::Open(pump) if !pump.cancelled() => {
+                    if pump.drive(&mut self.session, id, &self.wake).is_ok() {
+                        return !pump.completed();
+                    }
+                }
+                _ => {}
+            }
+            if matches!(active,Active::Open(pump) if pump.sent_fin()) {
+                // A completed write half can still have bytes in flight.
+                // Cancel only reads when the application drops the handle.
+                let _ = self.session.wire.conn.stream_shutdown(
+                    id,
+                    quiche::Shutdown::Read,
+                    h3::WireErrorCode::RequestCancelled as u64,
+                );
+                self.resets.push(id);
+                return false;
+            }
+            reset(&mut self.session, id, &mut self.resets);
+            false
+        });
+        self.resets.retain(|&id| {
+            let conn = &mut self.session.wire.conn;
+            if !conn.stream_finished(id) || conn.stream_capacity(id).is_ok() {
+                return true;
+            }
+            // quiche 0.30 keeps HTTP/3 state after a QUIC reset until an H3
+            // operation observes the closed transport stream. No bytes can
+            // be written here (see quiche's collect_reset_streams test).
+            let _ = self.session.h3.send_body(conn, id, &[], true);
+            false
+        });
+        self.retiring |= self.resets.len() >= MAX_PENDING_RESETS;
+        Ok(())
     }
 }
 
-fn cancel(session: &mut Session, id: u64) {
+fn reset(session: &mut Session, id: u64, resets: &mut Vec<u64>) {
     for direction in [quiche::Shutdown::Read, quiche::Shutdown::Write] {
         let _ = session.wire.conn.stream_shutdown(
             id,
@@ -109,115 +322,19 @@ fn cancel(session: &mut Session, id: u64) {
             h3::WireErrorCode::RequestCancelled as u64,
         );
     }
+    resets.push(id);
 }
 
-fn handle_event(active: &mut Active, event: h3::Event) -> io::Result<()> {
-    match event {
-        h3::Event::Headers { list, .. } if active.reply.is_some() => {
-            let code = status(&list).map_err(io::Error::other)?;
-            if (100..200).contains(&code) {
-                return Ok(());
-            }
-            if !(200..300).contains(&code) {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("CONNECT rejected with HTTP {code}"),
-                ));
-            }
-            active
-                .reply
-                .take()
-                .unwrap()
-                .send(Ok(()))
-                .map_err(|_| disconnected())?;
-        }
-        h3::Event::Data if active.reply.is_none() => active.pump.readable = true,
-        h3::Event::Finished if active.reply.is_none() => active.pump.finished = true,
-        h3::Event::Reset(_) | h3::Event::Data | h3::Event::Finished => return Err(disconnected()),
-        _ => {}
+fn accept_stream(reply: Reply, code: Option<u16>, wake: &Arc<Notify>) -> Option<stream::Pump> {
+    let code = code?;
+    if !(200..300).contains(&code) {
+        let _ = reply.send(Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("CONNECT rejected with HTTP {code}"),
+        )));
+        return None;
     }
-    Ok(())
-}
-
-async fn serve(
-    session: &mut Session,
-    requests: &mut mpsc::Receiver<Request>,
-    wake: &Arc<Notify>,
-    first: Request,
-) -> anyhow::Result<()> {
-    let mut streams = HashMap::<u64, Active>::new();
-    let mut next = Some(first);
-    let mut draining = false;
-    loop {
-        loop {
-            match session.h3.poll(&mut session.wire.conn) {
-                Ok((_, h3::Event::GoAway)) => draining = true,
-                Ok((id, event)) => {
-                    if let Some(active) = streams.get_mut(&id) {
-                        if let Err(e) = handle_event(active, event) {
-                            if let Some(reply) = active.reply.take() {
-                                let _ = reply.send(Err(e));
-                            }
-                            streams.remove(&id);
-                            cancel(session, id);
-                        }
-                    }
-                }
-                Err(h3::Error::Done) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        streams.retain(|id, active| {
-            if active.pump.cancelled()
-                || (active.reply.is_none() && active.pump.drive(session, *id, wake).is_err())
-            {
-                cancel(session, *id);
-                return false;
-            }
-            !active.pump.completed()
-        });
-        if let Some(r) = next.take().filter(|r| !r.reply.is_closed()) {
-            let headers = [
-                h3::Header::new(b":method", b"CONNECT"),
-                h3::Header::new(b":authority", r.addr.to_string().as_bytes()),
-            ];
-            if draining {
-                let _ = r.reply.send(Err(disconnected()));
-            } else {
-                match session
-                    .h3
-                    .send_request(&mut session.wire.conn, &headers, false)
-                {
-                    Ok(id) => {
-                        streams.insert(
-                            id,
-                            Active {
-                                reply: Some(r.reply),
-                                pump: r.pump,
-                            },
-                        );
-                    }
-                    Err(
-                        h3::Error::StreamBlocked
-                        | h3::Error::TransportError(quiche::Error::StreamLimit),
-                    ) => next = Some(r),
-                    Err(e) => {
-                        let _ = r.reply.send(Err(io::Error::other(e)));
-                    }
-                }
-            }
-        }
-        session.wire.flush().await?;
-        if draining && streams.is_empty() {
-            return Ok(());
-        }
-        tokio::select! {
-            result=session.wire.wait()=>result?,
-            ()=wake.notified()=>{},
-            incoming=requests.recv(),if next.is_none() => {
-                let Some(r)=incoming else {return Ok(())};
-                next=Some(r);
-            }
-        }
-    }
+    let (stream, pump) = stream::pair(wake.clone());
+    reply.send(Ok(stream)).ok()?;
+    Some(pump)
 }

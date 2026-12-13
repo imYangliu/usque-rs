@@ -175,3 +175,21 @@ async fn target_selection_keeps_ipv6_when_a_records_fill_the_budget() -> anyhow:
     timeout(Duration::from_secs(2), echo).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn plain_http_does_not_pin_a_socket_per_visited_origin() -> anyhow::Result<()> {
+    let (peer, mut client) = setup(Mode::Http, None).await?;
+    timeout(Duration::from_secs(3), async {
+        for _ in 0..2 {
+            client
+                .write_all(b"GET http://192.0.2.4:8080/ HTTP/1.1\r\nHost: 192.0.2.4:8080\r\n\r\n")
+                .await?;
+            assert_eq!(status(&mut client).await?, 200);
+            expect(&mut client, b"ok").await?;
+        }
+        assert_eq!(peer.requests.len(), 2);
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}

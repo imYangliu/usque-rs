@@ -1,9 +1,10 @@
 //! Bounded queues bridge Tokio's byte-stream API and quiche's single owner.
 //! An empty chunk means FIN. A lost channel without FIN means a reset.
-use super::{Client, Session};
+use super::Session;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use quiche::h3;
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::Arc,
@@ -11,7 +12,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, Notify},
+    sync::{mpsc, oneshot, Notify},
 };
 use tokio_util::sync::PollSender;
 
@@ -19,11 +20,12 @@ const CHUNK: usize = 16 * 1024;
 const DEPTH: usize = 4;
 
 pub struct Stream {
-    client: Client,
+    wake: Arc<Notify>,
     reads: mpsc::Receiver<Bytes>,
     writes: PollSender<Bytes>,
     pending: Bytes,
     eof: bool,
+    fin: Option<oneshot::Receiver<()>>,
 }
 
 pub(super) struct Pump {
@@ -33,18 +35,20 @@ pub(super) struct Pump {
     pub readable: bool,
     pub finished: bool,
     eof: bool,
-    sent_fin: bool,
+    fin: Option<oneshot::Sender<()>>,
 }
 
-pub(super) fn pair(client: Client) -> (Stream, Pump) {
+pub(super) fn pair(wake: Arc<Notify>) -> (Stream, Pump) {
     let (up, writes) = mpsc::channel(DEPTH);
     let (reads, down) = mpsc::channel(DEPTH);
+    let (sent, fin) = oneshot::channel();
     let stream = Stream {
-        client,
+        wake,
         reads: down,
         writes: PollSender::new(up),
         pending: Bytes::new(),
         eof: false,
+        fin: Some(fin),
     };
     let pump = Pump {
         reads,
@@ -53,7 +57,7 @@ pub(super) fn pair(client: Client) -> (Stream, Pump) {
         readable: false,
         finished: false,
         eof: false,
-        sent_fin: false,
+        fin: Some(sent),
     };
     (stream, pump)
 }
@@ -73,7 +77,7 @@ impl AsyncRead for Stream {
         }
         if self.pending.is_empty() {
             self.pending = ready!(self.reads.poll_recv(cx)).ok_or_else(reset)?;
-            self.client.wake.notify_one();
+            self.wake.notify_one();
             self.eof = self.pending.is_empty();
         }
         let n = buf.remaining().min(self.pending.len());
@@ -89,7 +93,7 @@ impl Stream {
         self.writes
             .send_item(Bytes::copy_from_slice(buf))
             .map_err(|_| reset())?;
-        self.client.wake.notify_one();
+        self.wake.notify_one();
         Poll::Ready(Ok(()))
     }
 }
@@ -117,6 +121,13 @@ impl AsyncWrite for Stream {
             ready!(self.enqueue(cx, &[]))?;
             self.writes.close();
         }
+        // Wait until quiche accepts every queued byte and the FIN. If the
+        // session is reset meanwhile, dropping the sender reports a failure.
+        if let Some(fin) = &mut self.fin {
+            let result = ready!(Pin::new(fin).poll(cx));
+            self.fin = None;
+            result.map_err(|_| reset())?;
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -124,7 +135,7 @@ impl AsyncWrite for Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.reads.close();
-        self.client.wake.notify_one();
+        self.wake.notify_one();
     }
 }
 
@@ -133,8 +144,11 @@ impl Pump {
         self.reads.is_closed() && !self.eof
     }
 
+    pub fn sent_fin(&self) -> bool {
+        self.fin.is_none()
+    }
     pub fn completed(&self) -> bool {
-        self.eof && self.sent_fin
+        self.eof && self.fin.is_none()
     }
 
     pub fn drive(&mut self, session: &mut Session, id: u64, wake: &Arc<Notify>) -> h3::Result<()> {
@@ -159,7 +173,7 @@ impl Pump {
         }
         // Limit work per stream. Partial writes retain the unsent Bytes slice.
         for _ in 0..DEPTH {
-            if self.sent_fin {
+            if self.fin.is_none() {
                 break;
             }
             if self.pending.is_none() {
@@ -181,13 +195,17 @@ impl Pump {
             match result {
                 Ok(n) if n == len => {
                     self.pending = None;
-                    self.sent_fin = len == 0;
+                    if len == 0 {
+                        if let Some(sent) = self.fin.take() {
+                            let _ = sent.send(());
+                        }
+                    }
                 }
                 Ok(_) | Err(h3::Error::Done | h3::Error::StreamBlocked) => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
-        if !self.writes.is_empty() && !self.sent_fin {
+        if !self.writes.is_empty() && self.fin.is_some() {
             wake.notify_one();
         }
         Ok(())

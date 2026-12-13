@@ -77,9 +77,10 @@ impl Service<Uri> for Dialer {
 
 pub(super) fn forwarder(dialer: Dialer) -> Forwarder {
     Client::builder(TokioExecutor::new())
-        .pool_max_idle_per_host(2)
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(30))
+        // Host cardinality is unbounded. Retaining even one idle stream
+        // per origin would bypass the listener limit. The underlying H3
+        // session and the front-end keep-alive connection are still reused.
+        .pool_max_idle_per_host(0)
         .retry_canceled_requests(false)
         .build(dialer)
 }

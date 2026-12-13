@@ -19,6 +19,14 @@ pub(crate) struct Peer {
     server: tokio::task::JoinHandle<Result<()>>,
 }
 
+struct ServerConnection {
+    conn: quiche::Connection,
+    http: Option<h3::Connection>,
+    headers: std::collections::HashMap<u64, bool>,
+    http_origins: std::collections::HashMap<u64, Vec<u8>>,
+    responses: std::collections::HashMap<u64, (std::collections::VecDeque<u8>, bool)>,
+}
+
 impl Drop for Peer {
     fn drop(&mut self) {
         self.server.abort();
@@ -71,54 +79,84 @@ impl Peer {
         let run = async move {
             let mut recv = vec![0; 65535];
             let mut out = vec![0; 1452];
-            let mut http = None;
-            let mut headers = std::collections::HashMap::new();
-            let mut http_origins = std::collections::HashMap::<u64, Vec<u8>>::new();
-            let mut responses =
-                std::collections::HashMap::<u64, (std::collections::VecDeque<u8>, bool)>::new();
-            let (_, remote) = socket.peek_from(&mut recv).await?;
-            let mut conn = quiche::accept(
-                &quiche::ConnectionId::from_ref(&[9; 20]),
-                None,
-                local,
-                remote,
-                &mut config,
-            )?;
+            let mut peers =
+                std::collections::HashMap::<std::net::SocketAddr, ServerConnection>::new();
             loop {
-                let delay = conn.timeout().unwrap_or(Duration::from_secs(10));
-                tokio::select! {
+                let next = peers
+                    .iter()
+                    .filter_map(|(addr, peer)| peer.conn.timeout_instant().map(|at| (*addr, at)))
+                    .min_by_key(|(_, at)| *at);
+                let timer = async {
+                    match next {
+                        Some((addr, at)) => {
+                            tokio::time::sleep_until(at.into()).await;
+                            addr
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                let addr = tokio::select! {
                     r=socket.recv_from(&mut recv)=>{
                         let (n,from)=r?;
-                        conn.recv(&mut recv[..n],quiche::RecvInfo{from,to:local})?;
+                        if let std::collections::hash_map::Entry::Vacant(slot)=peers.entry(from) {
+                            let mut cid=[0;20];
+                            boring::rand::rand_bytes(&mut cid)?;
+                            let conn=quiche::accept(&quiche::ConnectionId::from_ref(&cid), None,local,from,&mut config)?;
+                            slot.insert(ServerConnection{conn, http:None,headers:Default::default(), http_origins:Default::default(),responses:Default::default()});
+                        }
+                        peers.get_mut(&from).unwrap().conn.recv(&mut recv[..n],quiche::RecvInfo{from,to:local})?;
+                        from
                     }
-                    ()=tokio::time::sleep(delay)=>conn.on_timeout(),
-                }
+                    addr=timer=>{
+                        peers.get_mut(&addr).unwrap().conn.on_timeout();
+                        addr
+                    }
+                };
+                let ServerConnection {
+                    conn,
+                    http,
+                    headers,
+                    http_origins,
+                    responses,
+                } = peers.get_mut(&addr).unwrap();
                 if conn.is_established() && http.is_none() {
                     let mut settings = h3::Config::new()?;
                     settings.enable_extended_connect(true);
-                    http = Some(h3::Connection::with_transport(&mut conn, &settings)?);
+                    *http = Some(h3::Connection::with_transport(conn, &settings)?);
                 }
-                if let Some(h3) = &mut http {
+                if let Some(h3) = http {
                     loop {
-                        match h3.poll(&mut conn) {
+                        match h3.poll(conn) {
                             Ok((id, h3::Event::Headers { list, .. })) => {
                                 let refused = list.iter().any(|h| {
                                     h.name() == b":authority" && h.value().ends_with(b":9")
                                 });
                                 if list.iter().any(|h| {
-                                    h.name() == b":authority" && h.value().ends_with(b":80")
+                                    h.name() == b":authority"
+                                        && (h.value().ends_with(b":80")
+                                            || h.value().ends_with(b":8080"))
                                 }) {
                                     http_origins.insert(id, Vec::new());
+                                }
+                                if list.iter().any(|h| {
+                                    h.name() == b":authority" && h.value().ends_with(b":4321")
+                                }) {
+                                    h3.send_goaway(conn, id + 4)?;
                                 }
                                 tx.send(list).unwrap();
                                 headers.insert(id, refused);
                             }
                             Ok((id, h3::Event::Data)) => {
-                                while let Ok(n) = h3.recv_body(&mut conn, id, &mut recv[..4096]) {
+                                while let Ok(n) = h3.recv_body(conn, id, &mut recv[..4096]) {
                                     let (data, fin) = responses.entry(id).or_default();
                                     if let Some(req) = http_origins.get_mut(&id) {
                                         req.extend_from_slice(&recv[..n]);
                                         if req.ends_with(b"\r\n\r\n") {
+                                            if req.windows(5).any(|w| w == b":8080") {
+                                                data.extend(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                                                req.clear();
+                                                continue;
+                                            }
                                             data.extend(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: X-Response-Hop\r\nX-Response-Hop: test\r\n\r\n",req.len()).bytes());
                                             data.extend(req.iter());
                                             *fin = true;
@@ -136,11 +174,25 @@ impl Peer {
                             Err(e) => return Err(e.into()),
                         }
                     }
+                    // Observe STOP_SENDING even for streams with no pending
+                    // response. quiche releases the peer's stream credit only
+                    // after the application has noticed the cancellation.
+                    for id in conn.writable() {
+                        if matches!(
+                            conn.stream_capacity(id),
+                            Err(quiche::Error::StreamStopped(_))
+                        ) {
+                            let _ = h3.send_body(conn, id, &[], true);
+                            responses.remove(&id);
+                            http_origins.remove(&id);
+                            headers.remove(&id);
+                        }
+                    }
                     headers.retain(|&id, refused| {
                         let status = if *refused { b"403" } else { b"200" };
                         matches!(
                             h3.send_response(
-                                &mut conn,
+                                conn,
                                 id,
                                 &[h3::Header::new(b":status", status)],
                                 *refused
@@ -152,7 +204,7 @@ impl Peer {
                         if headers.contains_key(&id) || data.is_empty() && !*fin {
                             return true;
                         }
-                        match h3.send_body(&mut conn, id, data.make_contiguous(), *fin) {
+                        match h3.send_body(conn, id, data.make_contiguous(), *fin) {
                             Ok(n) => {
                                 data.drain(..n);
                                 !*fin || !data.is_empty()
@@ -169,12 +221,12 @@ impl Peer {
                     socket.send_to(&out[..n], info.to).await?;
                 }
                 if conn.is_closed() || conn.is_draining() {
-                    return Ok(());
+                    peers.remove(&addr);
                 }
             }
         };
         let server = tokio::spawn(async {
-            let result = run.await;
+            let result: Result<()> = run.await;
             if let Err(e) = &result {
                 eprintln!("test QUIC peer: {e:?}");
             }
