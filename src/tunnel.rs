@@ -2,13 +2,15 @@
 //! cannot leave a reader, a stats task or an extra network connection behind.
 use std::{
     io,
+    pin::Pin,
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use quiche::h3::{self, Header};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::timeout,
 };
 
@@ -66,6 +68,26 @@ async fn read_first(
         len,
         since: Instant::now(),
     }))
+}
+
+// Poll exactly once. In particular, never wait for a second IP packet to
+// fill a QUIC packet. A busy TUN also yields to UDP after a bounded burst.
+async fn read_ready(
+    dev: &mut (impl AsyncRead + Unpin),
+    frame: &mut Datagram,
+) -> Result<Option<usize>> {
+    std::future::poll_fn(|cx| {
+        let mut buf = ReadBuf::new(frame.payload_mut());
+        Poll::Ready(match Pin::new(&mut *dev).poll_read(cx, &mut buf) {
+            Poll::Pending => Ok(None),
+            Poll::Ready(Err(e)) => Err(DeviceError(e).into()),
+            Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                Err(DeviceError(io::ErrorKind::UnexpectedEof.into()).into())
+            }
+            Poll::Ready(Ok(())) => Ok(Some(buf.filled().len())),
+        })
+    })
+    .await
 }
 
 async fn write_packet(dev: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> Result<()> {
@@ -206,15 +228,14 @@ impl Tunnel {
         &mut self,
         dev: &mut (impl AsyncWrite + Unpin),
         mut packet: PendingPacket,
-        mtu: usize,
+        cap: usize,
     ) -> Result<()> {
-        let cap = self.ip_limit()?.min(mtu);
         let payload = &mut packet.frame.payload_mut()[..packet.len];
-        if packet::validate_incoming(payload).is_err() {
-            self.stats.invalid += 1;
-            return Ok(());
-        }
         if packet.len > cap {
+            if packet::validate_incoming(payload).is_err() {
+                self.stats.invalid += 1;
+                return Ok(());
+            }
             self.stats.too_big += 1;
             if let Some(error) = icmp::compose_icmp_too_large(payload, u16::try_from(cap)?) {
                 write_packet(dev, &error).await?;
@@ -282,11 +303,25 @@ impl Tunnel {
         let mut next = Datagram::for_tun(mtu);
         loop {
             self.control()?;
-            if self.ipv6 && self.ip_limit()? < 1280 {
+            let cap = self.ip_limit()?.min(mtu);
+            if self.ipv6 && cap < 1280 {
                 bail!("path MTU fell below IPv6 minimum");
             }
             if let Some(frame) = pending.take() {
-                self.submit(dev, frame, mtu).await?;
+                const BURST: usize = 16;
+                let since = frame.since;
+                self.submit(dev, frame, cap).await?;
+                for _ in 1..BURST {
+                    if self.session.wire.conn.is_dgram_send_queue_full() {
+                        break;
+                    }
+                    let Some(len) = read_ready(dev, &mut next).await? else {
+                        break;
+                    };
+                    let frame = std::mem::replace(&mut next, Datagram::for_tun(mtu));
+                    self.submit(dev, PendingPacket { frame, len, since }, cap)
+                        .await?;
+                }
             }
             // Flush before waiting: the very first DNS query may be the
             // only packet this application ever submits.
@@ -523,5 +558,76 @@ async fn untrusted_quic_server_gets_no_connect_request() -> Result<()> {
         .context("unexpected success")?;
     assert!(format!("{err:#}").contains("pinned"), "{err:#}");
     assert!(peer.requests.try_recv().is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ready_small_packets_share_quic_packets_without_waiting_for_another_read() -> Result<()> {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+    struct Burst {
+        next: u8,
+        tx: tokio::sync::mpsc::UnboundedSender<u8>,
+    }
+    impl AsyncRead for Burst {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.next == 16 {
+                return Poll::Pending;
+            }
+            let mut pkt = [0; 60];
+            pkt[0] = 0x45;
+            pkt[3] = 60;
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[59] = self.next;
+            self.next += 1;
+            buf.put_slice(&pkt);
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for Burst {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert_eq!(buf.len(), 60);
+            assert_eq!(buf[8], 63);
+            self.tx.send(buf[59]).unwrap();
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let peer = crate::test_peer::Peer::start(true, true).await?;
+    let mut tun = Tunnel::connect(&peer.tls, &peer.options, true).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut dev = Burst { next: 0, tx };
+    let mut first = read_first(&mut dev, 1280).await?;
+    let before = tun.session.wire.conn.stats().sent;
+    tokio::select! {
+        r=tun.forward(&mut dev,&mut first,1280,Duration::ZERO)=>panic!("early disconnect {r:?}"),
+        r=timeout(Duration::from_secs(2),async{
+            for i in 0..16 {assert_eq!(rx.recv().await, Some(i));}
+        })=>r?,
+    }
+    let sent = tun.session.wire.conn.stats().sent - before;
+    assert!(
+        sent < 8,
+        "expected coalesced DATAGRAMs, sent {sent} packets"
+    );
+    assert_eq!(tun.stats.rx, 16);
     Ok(())
 }
