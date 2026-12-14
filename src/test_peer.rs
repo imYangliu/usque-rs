@@ -99,7 +99,13 @@ impl Peer {
                 };
                 let addr = tokio::select! {
                     r=socket.recv_from(&mut recv)=>{
-                        let (n,from)=r?;
+                        let (n,from)=match r {
+                            Ok(pkt) => pkt,
+                            // Windows reports ICMP Port Unreachable for a closed peer on the
+                            // next recv_from of an unconnected UDP socket (WSAECONNRESET).
+                            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                            Err(e) => return Err(e.into()),
+                        };
                         if let std::collections::hash_map::Entry::Vacant(slot)=peers.entry(from) {
                             let mut cid=[0;20];
                             boring::rand::rand_bytes(&mut cid)?;

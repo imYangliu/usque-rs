@@ -55,10 +55,6 @@ async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<Reques
         reply(s, 1).await?;
         return Ok(None);
     }
-    if header[1] != 1 && !(header[1] == 3 && dialer.client.supports_udp()) {
-        reply(s, 7).await?;
-        return Ok(None);
-    }
     let host = match header[3] {
         1 => Ipv4Addr::from(s.read_u32().await?).to_string(),
         4 => Ipv6Addr::from(s.read_u128().await?).to_string(),
@@ -69,6 +65,10 @@ async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<Reques
         }
     };
     let port = s.read_u16().await?;
+    if header[1] != 1 && !(header[1] == 3 && dialer.client.supports_udp()) {
+        reply(s, 7).await?;
+        return Ok(None);
+    }
     #[cfg(feature = "netstack")]
     if header[1] == 3 {
         return Ok(Some(Request::Associate(port)));
@@ -78,6 +78,7 @@ async fn request(s: &mut TcpStream, dialer: &Dialer) -> io::Result<Option<Reques
 
 pub(super) async fn handle(mut s: TcpStream, dialer: Dialer) -> anyhow::Result<()> {
     let Some(request) = timeout(Duration::from_secs(10), request(&mut s, &dialer)).await?? else {
+        let _ = s.shutdown().await;
         return Ok(());
     };
     let (host, port) = match request {
@@ -101,6 +102,7 @@ pub(super) async fn handle(mut s: TcpStream, dialer: Dialer) -> anyhow::Result<(
                 _ => 1,
             };
             reply(&mut s, code).await?;
+            let _ = s.shutdown().await;
         }
     }
     Ok(())
