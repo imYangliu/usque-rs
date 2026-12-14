@@ -15,6 +15,24 @@ cargo +1.88.0 check --locked --all-features --all-targets
 
 The test suite covers SEC1 and PKCS#8 keys, atomic exports, interrupted enrollment, pin mismatch, strict hybrid key exchange, missing HTTP/3 DATAGRAM support, packet bounds, stream cancellation, proxy authentication, dual-stack selection, DNS and UDP associations. A local HTTP fixture checks request bodies and recovery after failed updates. It cannot establish that a remote registration API will accept a request.
 
+## Resource pressure and transport behavior
+
+Run these targeted regressions with `cargo test --locked --all-features FILTER`. They use local sockets, in-process virtual devices and test keys. Keep performance timing separate from pass/fail checks.
+
+| Filter | Invariant |
+| --- | --- |
+| `listener_recovers` | On Unix only the child runs with a 24-descriptor limit. The same process serves an existing client and accepts another within two seconds after release. |
+| `delayed_dns` | Bursts of 1, 4, 8 and 32 packets per name cross a delayed resolver and an echo peer. Return each batch in one burst and verify all 45 replies and the counters. |
+| `proxy::udp` | Count queue overflow, invalid targets, timeouts and oversized datagrams. A control socket close cancels a stalled relay. |
+| `drain` | Four draining sessions still leave a fresh dial slot. Exhaustion fails promptly and freeing a slot permits a new request. |
+| `exhausted_l4` | Both CONNECT and ordinary HTTP respond with 503 when the shared driver is busy. The peer receives no extra requests. |
+| `flow_control` | One active stream transfers 1.2 million bytes beside 32 idle ones while respecting stream credit. |
+| `tx_buffer` | Packet storage stays at the same address through CONNECT-IP framing. Reused storage exposes only initialized bytes. |
+| `cold_virtual` | A single packet can start the tunnel. Dual-stack bursts retain packet sizes and sequence numbers. |
+| `transport::` | CUBIC is the default. A queued packet survives cancellation, the timer can be rearmed, and shutdown remains bounded. |
+
+For A/B work, use the same locked toolchain and release profile, isolate loopback traffic and alternate executable order. For L4, keep one stream busy among 1, 32, 128 and 256 open streams. Record process CPU time, p95 reply latency, resident memory and cancellation time. For the IP path, measure both small packets and near-MTU packets. If either build drops packets, report the missing count and repeat at a smaller window before comparing throughput. Record future QUIC release hints separately from actual sends. A controller that never supplies future times cannot demonstrate the pacing behavior.
+
 ## Real Linux TUN without a WARP account
 
 Use a trusted checkout on a machine with Python 3, iproute2, util-linux, the standard `kill` command, `/dev/net/tun` and permission to create a network namespace. Run the script from a normal shell. It builds the tests as your user. It uses sudo for the three kernel tests if needed. These executables run with elevated privileges, including any external client explicitly supplied.
@@ -44,9 +62,47 @@ Only use a device you control. Use an unused loopback port for proxy tests. Keep
 5. To measure recovery, insert a loopback UDP relay only between the test client and its endpoint. Stop forwarding its current socket. Measure until a new session returns a valid DNS reply. Confirm traffic and file descriptor counts across repeated disruptions.
 6. Stop only the test processes. Verify that temporary links and listeners are gone and that the original configuration, service and route are unchanged. Keep raw credentials and public IP addresses out of reports.
 
-## Reference measurements
+## Listener, UDP and L4 regression results
 
-The following is one independent comparison on a shared Debian 13 x86-64 VM with one virtual CPU and about 1 GiB of RAM. The outer path used IPv4 and both inner families worked. The reference clients were the [Go v5.0.0 release](https://github.com/Diniboy1123/usque/releases/tag/v5.0.0), the [original Rust revision](https://github.com/imYangliu/usque-rs/tree/1b808bb) built for GNU/Linux, and a full static x86-64 musl build at `e32a79e`. Later Linux test and documentation changes did not affect the release code. The original Rust build needed a key encoding conversion. All clients used the same device identity.
+The changes through `dd2b345` were checked against `b26deb6`. The Linux VM had one vCPU. The full build passed 109 Linux tests, including the isolated kernel tests, and 106 macOS tests. The Unix low-descriptor test sets only the child process limit. With a soft limit of 24 and default listener settings, both old proxy modes exited in three runs per mode on each OS. Both revised modes resumed service in all 12 runs after the load was released. A separate test held pressure for 5.65 seconds and checked existing clients, termination, logging and recovery.
+
+On a loopback-only network, 12 runs rotated the previous build, the revised build and a separate receive-buffer experiment. The table compares the first two. One stream exchanged 2,400 64-byte echoes after warm-up. The remaining streams stayed idle. Process CPU includes the H3 peer and the client. Each cell is the median across runs. The p95 columns use a per-run echo percentile.
+
+| Open streams | CPU before, µs | CPU after, µs | p95 before, µs | p95 after, µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 61.2 | 58.6 | 91.0 | 80.7 |
+| 32 | 68.3 | 63.2 | 99.8 | 79.8 |
+| 128 | 93.9 | 72.0 | 147.3 | 89.8 |
+| 256 | 121.7 | 85.3 | 162.5 | 110.4 |
+
+The 256-stream process used 12,400 KiB resident memory after the change and 12,280 KiB before. Median time to remove the active stream entries after cancellation was 0.85 ms and 0.87 ms respectively. Those times exclude the final peer acknowledgment of transport resets.
+
+With 16 in-flight 1,160-byte payloads, a separate userspace CONNECT-IP test returned 18,380 of 19,200 echoes before the change and all 19,200 after it. Both builds returned every 32-byte echo. At an eight-packet window both returned all 153,600 packets per payload size over 12 rounds. The smaller window avoids attributing a wait for missing echoes to CPU or throughput. These tests run with an in-process H3 peer and do not measure the public network.
+
+The locked CUBIC controller generated no future release hints in those tests. A rate-limited BBR2 test on the revised build recorded 13,583 future hints and zero early writes over four rounds. It incurred additional timer work. CUBIC remains the default. On the live path both controllers passed pinned hybrid handshakes, tunneled DNS and HTTPS over both inner families. The outer path used IPv4.
+
+## Live comparison after the fixes
+
+The full static x86-64 musl build at `dd2b345` and the Go v5.0.0 release alternated for five rounds per path on the same VM using the download method below. All 60 transfers returned HTTP 200 with the requested byte count. The table gives medians. CPU time and RSS are single-connection samples.
+
+| Path | Client | One connection, Mbps | Four total, Mbps | CPU, ms | RSS, KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native TUN | Go v5 | 119.38 | 82.91 | 138.39 | 20,864 |
+| Native TUN | Rust full | 157.16 | 112.28 | 83.37 | 6,408 |
+| L4 SOCKS5 | Go v5 | 152.55 | 125.49 | 74.91 | 18,108 |
+| L4 SOCKS5 | Rust full | 148.20 | 121.34 | 60.94 | 8,500 |
+| IP SOCKS5 | Go v5 | 96.56 | 58.81 | 170.67 | 22,032 |
+| IP SOCKS5 | Rust full | 106.22 | 117.74 | 97.39 | 7,176 |
+
+L4 download rates were close, with Go ahead in these trials. Median warm HTTPS times on TUN were 7.90 ms for Rust and 8.00 ms for Go. The Rust build recovered from all 20 controlled TUN outages, taking a median of 2.80 s and a maximum of 2.90 s. The descriptor count stayed at 12. Three separate L4 outages permitted subsequent new dials.
+
+A separate UDP comparison warmed each SOCKS proxy with a successful HTTPS request. The test then checked ten DNS responses per implementation across the default and 500 ms expiry profiles and each single-family profile. Rust returned 10 of 10. Go returned 0 of 10, with seven network-unreachable and three bind errors on this host. Both Rust revisions returned 10 of 10 in a separate low-rate comparison. The burst tests exercise a different failure mode.
+
+The earlier comparison below used the same host at a different time. Avoid comparing absolute speeds between runs.
+
+## Earlier reference measurements
+
+The following is one independent comparison on a shared Debian 13 x86-64 VM with one virtual CPU and about 1 GiB of RAM. The outer path used IPv4 and both inner families worked. The reference clients were the [Go v5.0.0 release](https://github.com/Diniboy1123/usque/releases/tag/v5.0.0), the [original Rust revision](https://github.com/imYangliu/usque-rs/tree/1b808bb) built for GNU/Linux, and a full static x86-64 musl build at `e32a79e`. The tests and documentation up to `b26deb6` used that same release code. The original Rust build needed a key encoding conversion. All clients used the same device identity.
 
 Five rounds rotated the client order. Each transfer used HTTPS over HTTP/1.1 to the Cloudflare speed test download endpoint. Each trial transferred 4 MiB, either on one connection or across four parallel connections. The timer included curl startup and TLS. Only HTTP 200 responses with the exact requested byte count qualified. All 70 transfers passed. Values below are medians. CPU is client process time per transfer. RSS is the post-transfer sample, in KiB. Only the single-connection trials contribute to the last two columns.
 

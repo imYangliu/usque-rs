@@ -96,6 +96,24 @@ Supply an executable path with `--on-connect` or `--on-disconnect`. The client i
 
 IP hooks run in session order. A slow connect hook delays the first packet, so keep it short. L4 hooks use a separate bounded queue and reserve disconnect capacity before publishing each connect event. A full queue skips the pair and emits a warning. Forced termination may prevent a disconnect event. Avoid logging credentials or full application URLs from a hook.
 
+## Userspace counters
+
+The IP proxies log one aggregate `netstack` line every 30 seconds by default and at exit. Set `--stats-period 0` to suppress periodic output. The counters cover the lifetime of the virtual interface across reconnects. They contain no client addresses, target names, credentials or packet contents.
+
+| Field | What it measures |
+| --- | --- |
+| `udp_sent` | SOCKS UDP datagrams accepted by the virtual socket. Delivery to the remote application still depends on the tunnel and network. |
+| `udp_coalesced` | Datagrams that shared an existing lookup for the same destination. |
+| `udp_dns_queued` | New destinations queued when all four lookup slots were occupied. |
+| `udp_pending_full` | Datagrams discarded at the 64-packet DNS backlog limit. |
+| `udp_dns_failed` | Datagrams lost because the group timed out, resolution failed or no usable address was available. Waiting for a slot counts against the DNS deadline. |
+| `udp_invalid`, `udp_rejected_peer` | Invalid or fragmented SOCKS headers, and packets rejected by client or upstream address checks. |
+| `udp_too_large` | Payloads exceeding the inner MTU after IP and UDP headers. At MTU 1280 the UDP payload budget is 1252 bytes over IPv4 and 1232 over IPv6. |
+| `udp_send_timeout`, `udp_send_failed` | Datagrams that exceeded the one-second send budget or failed on every eligible candidate. A resolved group shares that budget. |
+| `device_queue_full` | Mandatory replies dropped when the virtual device's 64-packet transmit queue was full. Ordinary sends receive backpressure. This count covers the entire virtual interface. |
+
+These totals describe different stages. For example, a datagram can share a lookup and later be sent or dropped. The separate `tunnel` line reports per-session QUIC and inner IP statistics. Kernel socket drops, network loss and missing remote replies need independent end-to-end checks.
+
 ## Troubleshooting
 
 | Observation | Next check |
@@ -104,6 +122,8 @@ IP hooks run in session order. A slow connect hook delays the first packet, so k
 | Pin validation fails | Check whether the configuration belongs to the endpoint. Verify the enrollment before rotating any key. |
 | QUIC handshake times out | Check the selected outer family, UDP port, permitted egress and return route. |
 | CONNECT-IP works but a proxy request fails | Verify the DNS mode and test a numeric target. Check authentication, UDP support and inner address families. |
+| File descriptor warning or listener retry | Check the process soft limit and actual open descriptors. Reduce `--max-connections` or allocate enough descriptors for clients, UDP sockets and the runtime. The estimate includes headroom and does not change the OS limit. |
+| L4 returns 503 during session rotation | Check for long-lived streams on draining sessions. New dials can resume after one drains. Existing streams stay on their original session. |
 | Large packets fail | Start at inner MTU 1280 and inspect the maximum inner datagram reported by `doctor`. Check ICMP delivery and the path MTU. |
 | `CONFIG.pending` exists | Preserve it and follow the [enrollment recovery steps](README.md#inspect-and-manage-a-device). |
 
