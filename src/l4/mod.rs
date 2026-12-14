@@ -1,6 +1,8 @@
 //! One lazy HTTP/3 connection per client. Each TCP target has its own
 //! flow-controlled CONNECT stream. Only its driver touches QUIC state.
+mod ready;
 mod stream;
+use ready::Ready;
 #[cfg(test)]
 mod tests;
 
@@ -9,13 +11,10 @@ use crate::{
     transport::{status, Options, Session},
 };
 use quiche::h3;
-use std::{
-    collections::HashMap, future::poll_fn, io, net::SocketAddr, sync::Arc, task::Poll,
-    time::Duration,
-};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 pub use stream::Stream;
 use tokio::{
-    sync::{mpsc, oneshot, Notify},
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::timeout,
 };
@@ -134,7 +133,8 @@ struct Worker {
     session: Session,
     streams: HashMap<u64, Active>,
     resets: Vec<u64>,
-    wake: Arc<Notify>,
+    wake: Arc<Ready>,
+    runnable: Vec<u64>,
     retiring: bool,
 }
 
@@ -144,7 +144,8 @@ impl Worker {
             session,
             streams: HashMap::new(),
             resets: Vec::new(),
-            wake: Arc::new(Notify::new()),
+            wake: Arc::default(),
+            runnable: Vec::new(),
             retiring: false,
         }
     }
@@ -190,20 +191,9 @@ impl Worker {
     }
 
     async fn wait(&mut self) -> anyhow::Result<()> {
-        let cancelled = poll_fn(|cx| {
-            for stream in self.streams.values_mut() {
-                if let Active::Waiting(reply) = stream {
-                    if reply.poll_closed(cx).is_ready() {
-                        return Poll::Ready(());
-                    }
-                }
-            }
-            Poll::Pending
-        });
         tokio::select! {
             result=self.session.wire.wait()=>result,
             ()=self.wake.notified()=>Ok(()),
-            ()=cancelled=>Ok(()),
         }
     }
 
@@ -218,7 +208,9 @@ impl Worker {
             .send_request(&mut self.session.wire.conn, &headers, false)
         {
             Ok(id) => {
-                self.streams.insert(id, Active::Waiting(r.reply));
+                let mut reply = r.reply;
+                self.wake.watch(id, &mut reply);
+                self.streams.insert(id, Active::Waiting(reply));
             }
             Err(
                 h3::Error::StreamBlocked | h3::Error::TransportError(quiche::Error::StreamLimit),
@@ -254,7 +246,7 @@ impl Worker {
                                 continue;
                             }
                             if let Some(Active::Waiting(reply)) = self.streams.remove(&id) {
-                                if let Some(pump) = accept_stream(reply, code, &self.wake) {
+                                if let Some(pump) = accept_stream(reply, code, &self.wake, id) {
                                     self.streams.insert(id, Active::Open(pump));
                                     continue;
                                 }
@@ -262,10 +254,12 @@ impl Worker {
                         }
                         (Active::Open(pump), h3::Event::Data) => {
                             pump.readable = true;
+                            self.runnable.push(id);
                             continue;
                         }
                         (Active::Open(pump), h3::Event::Finished) => {
                             pump.finished = true;
+                            self.runnable.push(id);
                             continue;
                         }
                         (_, h3::Event::Reset(_) | h3::Event::Data | h3::Event::Finished) => {
@@ -279,12 +273,25 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.streams.retain(|&id, active| {
+        // quiche reports writable edges, including the peer's flow-control
+        // updates after a partial body write. Consume all edges before writing
+        // to avoid processing a newly re-armed stream twice in this turn.
+        while let Some(id) = self.session.wire.conn.stream_writable_next() {
+            self.runnable.push(id);
+        }
+        self.wake.collect(&mut self.runnable);
+        for id in self.runnable.drain(..) {
+            let Some(active) = self.streams.get_mut(&id) else {
+                continue;
+            };
             match active {
-                Active::Waiting(reply) if !reply.is_closed() => return true,
+                Active::Waiting(reply) if !reply.is_closed() => continue,
                 Active::Open(pump) if !pump.cancelled() => {
                     if pump.drive(&mut self.session, id, &self.wake).is_ok() {
-                        return !pump.completed();
+                        if pump.completed() {
+                            self.streams.remove(&id);
+                        }
+                        continue;
                     }
                 }
                 _ => {}
@@ -298,11 +305,11 @@ impl Worker {
                     h3::WireErrorCode::RequestCancelled as u64,
                 );
                 self.resets.push(id);
-                return false;
+            } else {
+                reset(&mut self.session, id, &mut self.resets);
             }
-            reset(&mut self.session, id, &mut self.resets);
-            false
-        });
+            self.streams.remove(&id);
+        }
         self.resets.retain(|&id| {
             let conn = &mut self.session.wire.conn;
             if !conn.stream_finished(id) || conn.stream_capacity(id).is_ok() {
@@ -330,7 +337,12 @@ fn reset(session: &mut Session, id: u64, resets: &mut Vec<u64>) {
     resets.push(id);
 }
 
-fn accept_stream(reply: Reply, code: Option<u16>, wake: &Arc<Notify>) -> Option<stream::Pump> {
+fn accept_stream(
+    reply: Reply,
+    code: Option<u16>,
+    wake: &Arc<Ready>,
+    id: u64,
+) -> Option<stream::Pump> {
     let code = code?;
     if !(200..300).contains(&code) {
         let _ = reply.send(Err(io::Error::new(
@@ -339,7 +351,7 @@ fn accept_stream(reply: Reply, code: Option<u16>, wake: &Arc<Notify>) -> Option<
         )));
         return None;
     }
-    let (stream, pump) = stream::pair(wake.clone());
+    let (stream, pump) = stream::pair(wake.clone(), id);
     reply.send(Ok(stream)).ok()?;
     Some(pump)
 }

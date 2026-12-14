@@ -1,6 +1,6 @@
 //! Bounded queues bridge Tokio's byte-stream API and quiche's single owner.
 //! An empty chunk means FIN. A lost channel without FIN means a reset.
-use super::Session;
+use super::{Ready, Session};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use quiche::h3;
 use std::{
@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot, Notify},
+    sync::{mpsc, oneshot},
 };
 use tokio_util::sync::PollSender;
 
@@ -20,7 +20,8 @@ const CHUNK: usize = 16 * 1024;
 const DEPTH: usize = 4;
 
 pub struct Stream {
-    wake: Arc<Notify>,
+    wake: Arc<Ready>,
+    id: u64,
     reads: mpsc::Receiver<Bytes>,
     writes: PollSender<Bytes>,
     pending: Bytes,
@@ -38,12 +39,13 @@ pub(super) struct Pump {
     fin: Option<oneshot::Sender<()>>,
 }
 
-pub(super) fn pair(wake: Arc<Notify>) -> (Stream, Pump) {
+pub(super) fn pair(wake: Arc<Ready>, id: u64) -> (Stream, Pump) {
     let (up, writes) = mpsc::channel(DEPTH);
     let (reads, down) = mpsc::channel(DEPTH);
     let (sent, fin) = oneshot::channel();
     let stream = Stream {
         wake,
+        id,
         reads: down,
         writes: PollSender::new(up),
         pending: Bytes::new(),
@@ -77,7 +79,7 @@ impl AsyncRead for Stream {
         }
         if self.pending.is_empty() {
             self.pending = ready!(self.reads.poll_recv(cx)).ok_or_else(reset)?;
-            self.wake.notify_one();
+            self.wake.mark(self.id);
             self.eof = self.pending.is_empty();
         }
         let n = buf.remaining().min(self.pending.len());
@@ -93,7 +95,7 @@ impl Stream {
         self.writes
             .send_item(Bytes::copy_from_slice(buf))
             .map_err(|_| reset())?;
-        self.wake.notify_one();
+        self.wake.mark(self.id);
         Poll::Ready(Ok(()))
     }
 }
@@ -135,7 +137,7 @@ impl AsyncWrite for Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.reads.close();
-        self.wake.notify_one();
+        self.wake.mark(self.id);
     }
 }
 
@@ -151,7 +153,7 @@ impl Pump {
         self.eof && self.fin.is_none()
     }
 
-    pub fn drive(&mut self, session: &mut Session, id: u64, wake: &Arc<Notify>) -> h3::Result<()> {
+    pub fn drive(&mut self, session: &mut Session, id: u64, wake: &Ready) -> h3::Result<()> {
         let conn = &mut session.wire.conn;
         while self.readable || (self.finished && !self.eof) {
             let Ok(place) = self.reads.try_reserve() else {
@@ -206,7 +208,7 @@ impl Pump {
             }
         }
         if !self.writes.is_empty() && self.fin.is_some() {
-            wake.notify_one();
+            wake.mark(id);
         }
         Ok(())
     }

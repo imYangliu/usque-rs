@@ -93,7 +93,7 @@ async fn goaway_rotates_new_dials_while_accepted_streams_drain() -> anyhow::Resu
 
 #[tokio::test]
 async fn shutdown_is_not_acknowledged_if_the_driver_loses_the_queued_fin() {
-    let (mut stream, pump) = super::stream::pair(Default::default());
+    let (mut stream, pump) = super::stream::pair(Default::default(), 0);
     stream.write_all(b"last").await.unwrap();
     let shutdown = tokio::spawn(async move { stream.shutdown().await });
     tokio::task::yield_now().await;
@@ -241,6 +241,35 @@ async fn cancellation_wakes_a_session_without_incoming_data() -> anyhow::Result<
             worker.wait().await?;
             worker.pump()?;
         }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flow_control_wakes_partial_writes_with_idle_neighbors() -> anyhow::Result<()> {
+    let peer = Peer::start(true, false).await?;
+    let client = Client::new(peer.tls.clone(), peer.options.clone())?;
+    timeout(Duration::from_secs(12), async {
+        let target = "192.0.2.1:443".parse()?;
+        let mut idle = Vec::new();
+        for _ in 0..32 {
+            idle.push(client.connect(target).await?);
+        }
+        let (mut read, mut write) = tokio::io::split(client.connect(target).await?);
+        let data: Vec<_> = (0..1_200_000).map(|i| (i % 251) as u8).collect();
+        let mut received = Vec::new();
+        tokio::try_join!(
+            async {
+                write.write_all(&data).await?;
+                write.shutdown().await
+            },
+            read.read_to_end(&mut received)
+        )?;
+        assert!(data == received);
+        idle[8].write_all(b"x").await?;
+        assert_eq!(idle[8].read_u8().await?, b'x');
         anyhow::Ok(())
     })
     .await??;
