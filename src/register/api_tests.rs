@@ -1,5 +1,4 @@
-//! Loopback-only enrollment with intentionally incomplete POST responses,
-//! ambiguous PATCH outcomes and a failed final file replacement.
+//! Loopback-only registration, enrollment and account requests.
 use super::*;
 use crate::{
     config::Config,
@@ -51,13 +50,21 @@ async fn respond(
     let n: usize = headers
         .lines()
         .find_map(|s| s.strip_prefix("content-length: "))
-        .context("expected content length")?
+        .unwrap_or("0")
         .parse()?;
     ensure!(n < 65536, "unexpected request size");
     let mut body = vec![0; n];
     reader.read_exact(&mut body).await?;
-    let json = serde_json::from_slice(&body)?;
-    let data = serde_json::to_string(&response)?;
+    let json = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let data = if response.is_null() {
+        String::new()
+    } else {
+        serde_json::to_string(&response)?
+    };
     let reply=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len());
     reader.get_mut().write_all(reply.as_bytes()).await?;
     Ok((headers, json))
@@ -247,5 +254,220 @@ async fn refresh_rejects_a_different_device_and_redacts_the_body() -> Result<()>
         assert_eq!(std::fs::read(&file)?, original);
     }
     server.await??;
+    Ok(())
+}
+
+fn account_config() -> Config {
+    Config {
+        id: "device-test".into(),
+        access_token: "test-only".into(),
+        license: "old-key".into(),
+        endpoint_h2_v4: "192.0.2.2".into(),
+        ..Config::default()
+    }
+}
+
+async fn account_exchange(
+    listener: &TcpListener,
+    method: &str,
+    suffix: &str,
+    status: &str,
+    reply: Value,
+) -> Result<Value> {
+    let (head, body) = exchange(listener, status, reply).await?;
+    assert_eq!(
+        head.lines().next().unwrap(),
+        format!("{method} /v0a4471/reg/device-test/account{suffix} http/1.1")
+    );
+    assert!(head
+        .lines()
+        .any(|line| line == "authorization: bearer test-only"));
+    assert!(!head.contains("cf-access-jwt-assertion"));
+    Ok(body)
+}
+
+#[tokio::test]
+async fn account_info_handles_consumer_and_managed_accounts() -> Result<()> {
+    let (api, listener) = local().await?;
+    let cfg = account_config();
+    for fields in [
+        json!({"id":"consumer","account_type":"plus","role":"owner","license":"test-key",
+            "created":"2026-01-01T12:00:00Z","updated":"2026-02-01T12:00:00Z",
+            "premium_data":5_000_000_000_u64,"quota":6_000_000_000_u64,"warp_plus":true,
+            "referral_count":3,"referral_renewal_countdown":42}),
+        json!({"id":"team","managed":"2026-01-01T12:00:00Z","organization":"example"}),
+    ] {
+        let mut reply = fields.clone();
+        reply["extra"] = "private".into();
+        let (info, body) = tokio::join!(
+            api.account_info(&cfg),
+            account_exchange(&listener, "get", "", "200 OK", reply)
+        );
+        assert!(body?.is_null());
+        let info = info?;
+        if info.id == "team" {
+            assert!(!info.warp_plus && info.license.is_empty());
+        }
+        let encoded = serde_json::to_value(info)?;
+        assert!(encoded.get("extra").is_none());
+        for (key, value) in fields.as_object().unwrap() {
+            assert_eq!(&encoded[key], value);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_devices_round_trip_type_and_default_missing_fields() -> Result<()> {
+    let (api, listener) = local().await?;
+    let cfg = account_config();
+    let devices = json!([{"id":"one","type":"Android","model":"phone","name":"example",
+        "created":"2026-01-01T12:00:00Z","activated":"2026-02-01T12:00:00Z",
+        "active":true,"role":"owner"},{"id":"two"}]);
+    let (result, body) = tokio::join!(
+        api.account_devices(&cfg),
+        account_exchange(&listener, "get", "/devices", "200 OK", devices.clone())
+    );
+    assert!(body?.is_null());
+    let result = result?;
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].device_type, "Android");
+    assert!(!result[1].active && result[1].name.is_empty());
+    assert_eq!(serde_json::to_value(result)?[0], devices[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_set_and_reset_only_change_the_saved_license() -> Result<()> {
+    let (api, listener) = local().await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("device.json");
+    let path = file.to_str().unwrap();
+    let mut expected = account_config();
+    expected.save(path)?;
+    for (method, key, body) in [
+        ("put", Some("new-key"), json!({"license":"new-key"})),
+        ("delete", None, Value::Null),
+    ] {
+        let (result, sent) = tokio::join!(
+            api.update_license(path, key),
+            account_exchange(&listener, method, "", "200 OK", Value::Null)
+        );
+        assert_eq!(sent?, body);
+        result?;
+        expected.license = key.unwrap_or_default().into();
+        let saved: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(saved, serde_json::to_value(&expected)?);
+        assert_eq!(Config::load(path)?.license, expected.license);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_rejects_errors_and_redirects_without_disclosing_secrets_or_saving() -> Result<()> {
+    let (api, listener) = local().await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("device.json");
+    let path = file.to_str().unwrap();
+    account_config().save(path)?;
+    let original = std::fs::read(path)?;
+    for (status, expected) in [
+        ("403 Forbidden", "code 123"),
+        ("307 Temporary Redirect\r\nLocation: /redirected", "307"),
+    ] {
+        let reply = json!({"errors":[{"code":123,"message":"private response"}]});
+        let (result, sent) = tokio::join!(
+            api.update_license(path, Some("new-key")),
+            account_exchange(&listener, "put", "", status, reply)
+        );
+        assert_eq!(sent?, json!({"license":"new-key"}));
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains(expected), "{msg}");
+        for secret in ["test-only", "new-key", "private response"] {
+            assert!(!msg.contains(secret));
+        }
+        assert_eq!(std::fs::read(path)?, original);
+    }
+    let cfg = account_config();
+    let (result, sent) = tokio::join!(
+        api.account_info(&cfg),
+        account_exchange(
+            &listener,
+            "get",
+            "",
+            "200 OK",
+            json!({"quota":"private response"})
+        )
+    );
+    sent?;
+    let err = result.err().context("accepted invalid account response")?;
+    assert_eq!(format!("{err:#}"), "invalid WARP account response");
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_validates_device_credentials_and_license_before_sending() -> Result<()> {
+    let (api, listener) = local().await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("device.json");
+    let path = file.to_str().unwrap();
+    let mut cfg = account_config();
+    for id in ["", "../account", "x?query", "dévice", "x_y"] {
+        cfg.id = id.into();
+        cfg.save(path)?;
+        assert_eq!(
+            api.update_license(path, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid device id"
+        );
+    }
+    cfg = account_config();
+    cfg.access_token.clear();
+    cfg.save(path)?;
+    assert_eq!(
+        api.update_license(path, Some("new-key"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "missing access token"
+    );
+    account_config().save(path)?;
+    for key in ["", "a b", "x\ny", "a\t", "a\u{00a0}", "b\x7f", "a\0b"] {
+        assert_eq!(
+            api.update_license(path, Some(key))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid license key"
+        );
+    }
+    assert!(timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_reports_remote_success_when_local_save_fails() -> Result<()> {
+    let (api, listener) = local().await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("device.json");
+    let path = file.to_str().unwrap();
+    account_config().save(path)?;
+    let server = async {
+        let (socket, _) = timeout(Duration::from_secs(3), listener.accept()).await??;
+        std::fs::rename(&file, file.with_extension("old"))?;
+        std::fs::create_dir(&file)?;
+        respond(socket, "200 OK", Value::Null).await
+    };
+    let (result, sent) = tokio::join!(api.update_license(path, None), server);
+    sent?;
+    let msg = result.unwrap_err().to_string();
+    assert!(
+        msg.contains("remote license update succeeded")
+            && msg.contains("local configuration failed")
+    );
     Ok(())
 }

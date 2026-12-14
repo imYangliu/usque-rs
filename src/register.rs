@@ -1,10 +1,12 @@
-//! WARP registration and device enrollment. Only tests can point the API
+//! WARP registration, enrollment and account management. Only tests can point the API
 //! at a different host. Never forward credentials on an HTTP redirect.
 mod device;
+use crate::config::Config;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use boring::rand::rand_bytes;
 pub use device::{Enrollment, NewDevice};
+use reqwest::{Method, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -57,6 +59,38 @@ pub struct Account {
     pub license: Option<String>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AccountDetails {
+    pub id: String,
+    pub account_type: String,
+    pub created: String,
+    pub updated: String,
+    pub managed: String,
+    pub organization: String,
+    pub role: String,
+    pub license: String,
+    pub premium_data: u64,
+    pub quota: u64,
+    pub warp_plus: bool,
+    pub referral_count: u64,
+    pub referral_renewal_countdown: u64,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AccountDevice {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub device_type: String,
+    pub model: String,
+    pub name: String,
+    pub created: String,
+    pub activated: String,
+    pub active: bool,
+    pub role: String,
+}
+
 #[derive(Deserialize, Clone)]
 pub struct WarpConfig {
     pub peers: Vec<Peer>,
@@ -98,7 +132,7 @@ impl DeviceUpdate {
     }
 }
 
-async fn response<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+async fn check_status(response: Response) -> Result<Response> {
     let status = response.status();
     if !status.is_success() {
         // API errors can echo device data. Never append the raw body.
@@ -112,7 +146,12 @@ async fn response<T: serde::de::DeserializeOwned>(response: reqwest::Response) -
         }
         bail!("WARP API returned {status}");
     }
-    response
+    Ok(response)
+}
+
+async fn response<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+    check_status(response)
+        .await?
         .json()
         .await
         .map_err(|_| anyhow::anyhow!("invalid WARP account response"))
@@ -200,6 +239,74 @@ impl Api {
         response(resp).await
     }
 
+    fn device_request(
+        &self,
+        method: Method,
+        id: &str,
+        token: &str,
+        suffix: &str,
+    ) -> Result<RequestBuilder> {
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid device id"
+        );
+        anyhow::ensure!(!token.is_empty(), "missing access token");
+        Ok(self
+            .client
+            .request(method, format!("{}/{id}{suffix}", self.endpoint))
+            .bearer_auth(token))
+    }
+
+    async fn account_get<T: serde::de::DeserializeOwned>(
+        &self,
+        cfg: &Config,
+        suffix: &str,
+    ) -> Result<T> {
+        let resp = self
+            .device_request(Method::GET, &cfg.id, &cfg.access_token, suffix)?
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("account request failed")?;
+        response(resp).await
+    }
+
+    pub async fn account_info(&self, cfg: &Config) -> Result<AccountDetails> {
+        self.account_get(cfg, "/account").await
+    }
+
+    pub async fn account_devices(&self, cfg: &Config) -> Result<Vec<AccountDevice>> {
+        self.account_get(cfg, "/account/devices").await
+    }
+
+    /// Bind a license, or unbind the device when passed None.
+    pub async fn update_license(&self, path: &str, license: Option<&str>) -> Result<()> {
+        let mut cfg = Config::load(path)?;
+        let method = if license.is_some() {
+            Method::PUT
+        } else {
+            Method::DELETE
+        };
+        let mut req = self.device_request(method, &cfg.id, &cfg.access_token, "/account")?;
+        if let Some(key) = license {
+            anyhow::ensure!(
+                !key.is_empty() && !key.chars().any(|c| c.is_control() || c.is_whitespace()),
+                "invalid license key"
+            );
+            req = req.json(&serde_json::json!({"license": key}));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("license request failed")?;
+        // Successful writes can have an empty body.
+        check_status(resp).await?;
+        cfg.license = license.unwrap_or_default().to_owned();
+        cfg.save(path)
+            .context("remote license update succeeded but saving the local configuration failed")
+    }
+
     async fn enroll_key(
         &self,
         id: &str,
@@ -207,16 +314,9 @@ impl Api {
         public_key: &[u8],
         device_name: Option<&str>,
     ) -> Result<AccountData> {
-        anyhow::ensure!(
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid device id"
-        );
-        anyhow::ensure!(!token.is_empty(), "missing access token");
         let update = DeviceUpdate::new(public_key, device_name);
         let resp = self
-            .client
-            .patch(format!("{}/{id}", self.endpoint))
-            .bearer_auth(token)
+            .device_request(Method::PATCH, id, token, "")?
             .json(&update)
             .send()
             .await
