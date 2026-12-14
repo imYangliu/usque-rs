@@ -33,6 +33,20 @@ Run these targeted regressions with `cargo test --locked --all-features FILTER`.
 
 For A/B work, use the same locked toolchain and release profile, isolate loopback traffic and alternate executable order. For L4, keep one stream busy among 1, 32, 128 and 256 open streams. Record process CPU time, p95 reply latency, resident memory and cancellation time. For the IP path, measure both small packets and near-MTU packets. If either build drops packets, report the missing count and repeat at a smaller window before comparing throughput. Record future QUIC release hints separately from actual sends. A controller that never supplies future times cannot demonstrate the pacing behavior.
 
+## Linux release archives
+
+A manual run of the Release workflow builds the Linux archives without publishing them. Pushes that change the release workflow, its packaging script or the cross build configuration also exercise this path. For each target, `scripts/package-linux.sh` unpacks the archive, checks the SHA-256 digest, rejects a dynamic ELF interpreter and runs `version` and `--help`. Foreign binaries run under QEMU user-mode emulation. Only a version tag matching `Cargo.toml` can publish. It must pass both the build matrix and CI.
+
+To check a downloaded archive on a compatible Linux host, place it in a new directory with `SHA256SUMS`. For example, for the full x86-64 package run the following commands. Substitute the release version as needed.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar xzf usque-rs-x86_64-linux-musl-v0.3.0.tar.gz &&
+  ./usque-rs version
+```
+
+The checksum verifies the archive against the supplied list. Use the isolated kernel tests below to verify the network path. Pass the unpacked program to `--client` for the echo test. These tests do not measure performance on physical routers.
+
 ## Real Linux TUN without a WARP account
 
 Use a trusted checkout on a machine with Python 3, iproute2, util-linux, the standard `kill` command, `/dev/net/tun` and permission to create a network namespace. Run the script from a normal shell. It builds the tests as your user. It uses sudo for the three kernel tests if needed. These executables run with elevated privileges, including any external client explicitly supplied.
@@ -128,4 +142,4 @@ An additional isolated IPv4 benchmark used a local echo peer and a Python sender
 
 Generated P-256 and P-384 credentials were also converted from PKCS#8 via the Rust export command. Each export retained the public key and an unknown JSON field, used mode 0600 and passed the dual-stack echo test with the Go v5 executable.
 
-The native Linux tests also passed for static ARM64 and ARMv7 hard-float clients under QEMU user-mode emulation. No physical ARM performance, live IPv6 outer path, remote enrollment, OpenWrt installation or hosted release job was tested.
+The native Linux tests also passed for static ARM64 and ARMv7 hard-float clients under QEMU user-mode emulation. That earlier run did not cover physical ARM performance, an IPv6 outer path, remote enrollment, installation on OpenWrt or a hosted release build.

@@ -14,7 +14,7 @@ cargo build --locked --release --all-features
 
 On macOS, use Xcode Command Line Tools, CMake, Ninja and a Rust toolchain. If bindgen cannot find libclang, set `LIBCLANG_PATH` to the directory containing your toolchain's libclang. Native TUN is Linux-only. See the [build choices](README.md#choose-a-build) for smaller binaries.
 
-Linux musl builds target static deployment. The release workflow builds full and TUN-only binaries for x86-64 and AArch64. Smaller router targets retain the default feature set. Choose the ABI that matches the firmware, including its floating-point ABI. A static binary still needs a compatible CPU, kernel and TUN driver.
+Linux musl builds target static deployment. The release workflow builds full and TUN-only binaries for x86-64 and AArch64. Smaller router targets retain the default feature set. Choose the ABI that matches the firmware, including its floating-point ABI. ARMv7 uses hard float. The other two 32-bit ARM archives use soft float. MIPSel is little-endian. A static binary still needs a compatible CPU, kernel and TUN driver.
 
 When using the macOS-hosted GCC 15.2 ARMv7 musl hard-float toolchain, its C++ runtime may reference `__sync_add_and_fetch_4` after Rust has already selected compiler builtins. For that specific link error, after configuring the ARM cross compiler and sysroot, use the following link order. It selects libgcc's ARM atomic operations before the competing runtime object.
 

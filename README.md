@@ -4,7 +4,9 @@ An independent Rust client for Cloudflare WARP over MASQUE. It can create a Linu
 
 ## Quick start
 
-Use an existing private device configuration if you have one. The commands below build all modes, validate the file without network access, then perform a live end-to-end test. No TUN device or elevated privileges are needed for these checks.
+[Download a Linux build](https://github.com/imYangliu/usque-rs/releases/latest) or build from source. For all proxy modes, choose the x86-64 or AArch64 archive without `-tun`. Download `SHA256SUMS` alongside the archive and run `sha256sum --check --ignore-missing SHA256SUMS` in that directory before extracting it. See the [build options](#choose-a-build) for smaller devices.
+
+Use an existing private device configuration if you have one. The commands below build all modes, validate the file offline and perform a live end-to-end test. For a prebuilt archive, replace the first two lines with `bin=./usque-rs`. These checks need no TUN device or elevated privileges.
 
 ```sh
 cargo build --locked --release --all-features
