@@ -13,15 +13,17 @@ fi
 
 case "$target" in
     x86_64-*) runner=() ;;
-    aarch64-*) runner=(qemu-aarch64) ;;
-    arm*-*) runner=(qemu-arm) ;;
-    mipsel-*) runner=(qemu-mipsel) ;;
+    aarch64-*) runner=(qemu-aarch64 -cpu cortex-a53) ;;
+    armv7-*) runner=(qemu-arm -cpu cortex-a7) ;;
+    arm-*) runner=(qemu-arm -cpu arm1176) ;;
+    armv5te-*) runner=(qemu-arm -cpu arm926) ;;
+    mipsel-*) runner=(qemu-mipsel -cpu 24Kc) ;;
     *) echo "Unsupported target $target" >&2; exit 1 ;;
 esac
 
 mkdir -p dist
 archive="$artifact-v$version.tar.gz"
-tar czf "dist/$archive" LICENSE.md README.md SETUP_NOTES.md \
+tar czf "dist/$archive" LICENSE.md README.md SETUP_NOTES.md docs/validation.md \
     -C "target/$target/release" usque-rs
 cd dist
 sha256sum "$archive" > "$archive.sha256"
@@ -40,7 +42,12 @@ test "$("${runner[@]}" "$bin" version)" = "usque-rs $version"
 commands=$("${runner[@]}" "$bin" --help)
 grep -Eq '^  nativetun ' <<< "$commands"
 case "$artifact" in
-    *-tun) ! grep -Eq '^  (register|socks|l4-socks) ' <<< "$commands" || exit 1 ;;
+    *-tun)
+        if grep -Eq '^  (register|socks|l4-socks) ' <<< "$commands"; then
+            echo "Unexpected proxy or registration support in TUN-only archive" >&2
+            exit 1
+        fi
+        ;;
     *)
         grep -Eq '^  register ' <<< "$commands"
         grep -Eq '^  l4-socks ' <<< "$commands"
