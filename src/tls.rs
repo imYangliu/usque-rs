@@ -106,7 +106,7 @@ fn matches_pin(peer: Option<&X509>, pin: &PKey<Public>) -> Result<()> {
 #[derive(Default, Clone)]
 pub struct Handshake {
     group: Arc<OnceLock<&'static str>>,
-    pin_error: Arc<OnceLock<String>>,
+    pin_result: Arc<OnceLock<Result<(), String>>>,
 }
 
 impl Handshake {
@@ -119,10 +119,14 @@ impl Handshake {
     }
 
     fn check_peer(&self, present: bool, require_pq: bool) -> Result<&'static str> {
-        if let Some(reason) = self.pin_error.get() {
+        if let Some(reason) = self.failure() {
             anyhow::bail!("{reason}");
         }
         ensure!(present, "endpoint sent no certificate");
+        ensure!(
+            self.pin_result.get().is_some(),
+            "endpoint pin verification missing"
+        );
         let group = self
             .group
             .get()
@@ -136,7 +140,7 @@ impl Handshake {
     }
 
     pub fn failure(&self) -> Option<&str> {
-        self.pin_error.get().map(String::as_str)
+        self.pin_result.get()?.as_ref().err().map(String::as_str)
     }
 }
 
@@ -163,15 +167,14 @@ impl TlsMaterial {
         tls.set_private_key(&self.key)?;
         tls.check_private_key()?;
         let info = Handshake::default();
-        let error = info.pin_error.clone();
+        let verification = info.pin_result.clone();
         let pin = self.pin.clone();
         // The enrollment key is the trust anchor. Reject a mismatch before
         // sending our client certificate, including on a resumed connection.
         tls.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
-            matches_pin(ssl.peer_certificate().as_ref(), &pin).map_err(|e| {
-                let _ = error.set(e.to_string());
-                SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE)
-            })
+            let result = matches_pin(ssl.peer_certificate().as_ref(), &pin);
+            let _ = verification.set(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            result.map_err(|_| SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
         });
         let group = info.group.clone();
         tls.set_info_callback(move |ssl, mode, _| {

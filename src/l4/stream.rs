@@ -33,17 +33,7 @@ impl Stream {
     pub(super) fn http2(stream: super::http2::Stream) -> Self {
         Self(Backend::Http2(stream))
     }
-
-    fn io(&mut self) -> Pin<&mut (dyn ByteStream + '_)> {
-        match &mut self.0 {
-            Backend::Http3(stream) => Pin::new(stream),
-            Backend::Http2(stream) => Pin::new(stream),
-        }
-    }
 }
-
-trait ByteStream: AsyncRead + AsyncWrite + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Unpin> ByteStream for T {}
 
 impl AsyncRead for Stream {
     fn poll_read(
@@ -51,7 +41,10 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.io().poll_read(cx, buf)
+        match &mut self.0 {
+            Backend::Http3(stream) => Pin::new(stream).poll_read(cx, buf),
+            Backend::Http2(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
     }
 }
 
@@ -61,13 +54,22 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.io().poll_write(cx, buf)
+        match &mut self.0 {
+            Backend::Http3(stream) => Pin::new(stream).poll_write(cx, buf),
+            Backend::Http2(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io().poll_flush(cx)
+        match &mut self.0 {
+            Backend::Http3(stream) => Pin::new(stream).poll_flush(cx),
+            Backend::Http2(stream) => Pin::new(stream).poll_flush(cx),
+        }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io().poll_shutdown(cx)
+        match &mut self.0 {
+            Backend::Http3(stream) => Pin::new(stream).poll_shutdown(cx),
+            Backend::Http2(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
     }
 }
 
