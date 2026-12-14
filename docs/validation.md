@@ -12,11 +12,24 @@ cargo test --locked
 cargo test --locked --no-default-features
 cargo test --locked --all-features
 cargo +1.88.0 check --locked --all-features --all-targets
+cargo +1.88.0 check --locked --no-default-features --all-targets
 ```
 
 The test suite covers SEC1 and PKCS#8 keys, atomic exports, interrupted enrollment, pin mismatch, strict hybrid key exchange, missing HTTP/3 DATAGRAM support, packet bounds, stream cancellation, proxy authentication, dual-stack selection, DNS and UDP associations. A local HTTP fixture checks request bodies and recovery after failed updates.
 
 Run `cargo test --locked account` to check consumer and managed responses, device lists, authenticated license changes, redirect rejection, error redaction, local persistence and CLI input handling. The fixture uses loopback and cannot confirm whether the live API will accept a request. Run `cargo test --locked h2_endpoint` for address selection and validation. The `export_converts` test checks that both configured HTTP/2 addresses survive export to `go.json`.
+
+## Native TUN checks
+
+The four Ubuntu jobs cover default, TUN-only, full and Rust 1.88 builds. The full Linux job also runs `scripts/check_linux.py` in isolated namespaces. The macOS and Windows jobs run full Clippy and tests plus `cargo check --locked --no-default-features`. Neither desktop job requires an elevated driver session.
+
+Run `cargo test --locked --no-default-features --bin usque-rs tun_device` on any supported OS for name validation, manual configuration aliases and exact command arguments in dual-stack and single-family modes. On macOS the same test suite uses a Unix datagram pair with `tun::AsyncDevice` to check both directions of the four-byte big-endian address-family header. `packet_information(true)` strips it on read and adds it on write. The tunnel sees raw IP. On Windows, the CLI suite also checks an explicit missing DLL path. Both desktop platforms reject `--persist` before loading credentials.
+
+For privileged checks, use a disposable host with a provisioned account. Follow the [macOS utun](../SETUP_NOTES.md#native-tun-on-macos) or [Windows Wintun](../SETUP_NOTES.md#native-tun-on-windows) instructions.
+
+1. Record default routes and DNS before starting. Open a fresh interface with `-I`. Verify no configured addresses, fallback IPv4 alias or requested MTU were applied by the client. Account for OS-generated link-local addresses. The [local tun patch](../vendor/tun/README.md) prevents implicit assignment even when IPv4 is disabled.
+2. Repeat without `-I`, then with `-F` and `-S` separately. Check the logged name, enabled /32 and /128 addresses and MTU with `ifconfig` or `Get-NetIPAddress` and `Get-NetIPInterface`. Check the original uplink still reaches the outer endpoint.
+3. Use the single-host route example for an enabled family. Check the trace reports WARP, remove the route and stop with Ctrl+C. Compare the default routes and DNS with the starting state. Unit tests alone cannot establish driver operation or live connectivity.
 
 ## HTTP/2 loopback checks
 

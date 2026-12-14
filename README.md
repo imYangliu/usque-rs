@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An independent Rust client for Cloudflare WARP over MASQUE. It can create a Linux TUN interface, proxy TCP over HTTP/3 or HTTP/2 CONNECT, or run a userspace IP stack with SOCKS5 UDP and tunneled DNS. It reads device configurations from [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) and earlier Rust builds.
+An independent Rust client for Cloudflare WARP over MASQUE. It can create a native TUN interface on Linux, macOS or Windows, proxy TCP over HTTP/3 or HTTP/2 CONNECT, or run a userspace IP stack with SOCKS5 UDP and tunneled DNS. It reads device configurations from [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) and earlier Rust builds.
 
 ## Quick start
 
@@ -28,11 +28,11 @@ Look for `warp=on` or `warp=plus`. The trace also contains your public IP addres
 
 ## Choose a build
 
-Build from the repository root with Rust 1.88 or newer, CMake 3.22 or newer, a C++17 compiler, Perl, Clang and libclang. See [setup notes](SETUP_NOTES.md) for build dependencies, Linux routing, OpenWrt and isolated testing.
+Build from the repository root with Rust 1.88 or newer, CMake 3.22 or newer, a C++17 compiler, Perl, Clang and libclang. See [setup notes](SETUP_NOTES.md) for build dependencies, platform routing, OpenWrt and isolated testing.
 
 | Cargo flags after `cargo build --locked --release` | Commands included |
 | --- | --- |
-| `--no-default-features` | `nativetun` on Linux, `doctor`, `export`, `version` |
+| `--no-default-features` | `nativetun` on Linux, macOS and Windows, `doctor`, `export`, `version` |
 | Default | Above plus `register`, `enroll`, `account`, `l4-socks`, `l4-http-proxy` |
 | `--features netstack` or `--all-features` | Above plus `socks`, `http-proxy` and `doctor --probe` |
 
@@ -42,7 +42,7 @@ For a gateway with pre-provisioned credentials, `--no-default-features --feature
 
 | Command | Transport and use | Default DNS for target names |
 | --- | --- | --- |
-| `nativetun` | Linux TUN over CONNECT-IP for routed IPv4 and IPv6 | Managed by your OS |
+| `nativetun` | Native TUN over CONNECT-IP for routed IPv4 and IPv6 | Managed by your OS |
 | `l4-socks` | SOCKS5 CONNECT over multiplexed HTTP/3 or HTTP/2 streams, TCP only | Quad9 from the host |
 | `l4-http-proxy` | Plain HTTP/1 and HTTPS CONNECT over the same L4 transport | Quad9 from the host |
 | `socks` | Userspace TCP and SOCKS5 UDP ASSOCIATE over CONNECT-IP | Quad9 inside the tunnel |
@@ -58,6 +58,16 @@ Choose `socks` when an application needs UDP or tunnel-side DNS. Choose `l4-sock
 - A SOCKS5 UDP association lives as long as its TCP control connection and accepts one client address and port. `--udp-timeout 60s` retires an idle upstream socket. The next datagram opens another one. Zero disables expiry. Only unfragmented SOCKS datagrams that fit the inner MTU are supported.
 - Up to four DNS lookups can run at once per association. Packets for the same name and port share an in-flight lookup and keep their submission order. At most 64 packets can await DNS, including those waiting for a resolver slot. Overflow and failed sends appear in the [userspace counters](SETUP_NOTES.md#userspace-counters).
 - L4 opens a shared HTTP/3 or HTTP/2 session on demand. Each TCP connection gets its own flow-controlled stream. A GOAWAY drains accepted streams while new dials open a new session. Four draining sessions can coexist with a new one. If all five are draining, a new dial fails immediately with HTTP 503, SOCKS general failure or Rust's `WouldBlock`. Dials can resume when a slot becomes free. Losing a session ends its active TCP streams. The client never replays application data or retries targets through a direct host TCP socket.
+
+## Native TUN
+
+All builds support `nativetun`. It sets the MTU and enabled addresses (IPv4 /32 and IPv6 /128). You choose routes and DNS. Use `-I`, `--no-iproute2` or `--no-auto-config` to manage link configuration yourself. Only Linux accepts `--persist`.
+
+- [Linux](SETUP_NOTES.md#native-tun-on-linux) requires `/dev/net/tun` and network administration privileges.
+- [macOS](SETUP_NOTES.md#native-tun-on-macos) uses `sudo ./usque-rs -c config.json nativetun`. Omit `-n` or use `-n utun` for automatic naming. For a single test destination, substitute the logged interface in `sudo route add -host 1.1.1.1 -interface utun7`.
+- [Windows](SETUP_NOTES.md#native-tun-on-windows) requires Administrator privileges and a matching [Wintun DLL](https://www.wintun.net/). Place `wintun.dll` beside the executable or specify `--wintun-dll PATH`. Run `.\usque-rs.exe -c config.json nativetun`. The default adapter is `usque`. A temporary route can be added with `netsh interface ipv4 add route 1.1.1.1/32 usque store=active`.
+
+Check for an existing host route first, keep the outer endpoint on the original uplink and follow the linked cleanup steps.
 
 ## Inspect and manage a device
 
@@ -114,7 +124,7 @@ HTTP/2 uses Go v5's `endpoint_h2_v4` (default `162.159.198.2`). With `-6`, set `
 - `-k 30s` controls keepalive, zero disables it. The default idle timeout is 90 seconds. Durations accept integer seconds or units such as `500ms`. IP tunnels preserve the first packet during connection setup, retry with bounded backoff and expire stale traffic. `--always-reconnect` starts immediately and retries while idle. `--stats-period 0` disables periodic counters.
 - Optional `--on-connect` and `--on-disconnect` executables receive [connection context](SETUP_NOTES.md#hooks) in a restricted environment. TUN and userspace IP modes run hooks per session. L4 runs hooks per selected stream.
 
-Port forwarding and Windows native TUN remain unimplemented. For behavior and performance checks see [validation](docs/validation.md).
+Port forwarding remains unimplemented. For behavior and performance checks see [validation](docs/validation.md).
 
 ## Project status
 

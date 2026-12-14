@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个基于 Rust 实现的独立 Cloudflare WARP MASQUE 客户端。支持创建 Linux TUN 网卡、通过 HTTP/3 或 HTTP/2 CONNECT 代理 TCP 流量，或运行内置用户态 IP 协议栈（支持 SOCKS5 UDP 与隧道内 DNS）。可直接读取 [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) 及早期 Rust 版本的设备配置文件。
+一个基于 Rust 实现的独立 Cloudflare WARP MASQUE 客户端。支持在 Linux、macOS 和 Windows 上创建原生 TUN 网卡、通过 HTTP/3 或 HTTP/2 CONNECT 代理 TCP 流量，或运行内置用户态 IP 协议栈（支持 SOCKS5 UDP 与隧道内 DNS）。可直接读取 [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) 及早期 Rust 版本的设备配置文件。
 
 ## 快速开始
 
@@ -28,11 +28,11 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 
 ## 选择构建方式
 
-在仓库根目录编译需要 Rust 1.88+、CMake 3.22+、C++17 编译器、Perl、Clang 与 libclang。关于编译依赖、Linux 路由配置、OpenWrt 部署和隔离测试，请参见 [SETUP_NOTES.md](SETUP_NOTES.md)。
+在仓库根目录编译需要 Rust 1.88+、CMake 3.22+、C++17 编译器、Perl、Clang 与 libclang。关于编译依赖、各平台路由配置、OpenWrt 部署和隔离测试，请参见 [SETUP_NOTES.md](SETUP_NOTES.md)。
 
 | `cargo build --locked --release` 后的参数 | 包含的子命令 |
 | --- | --- |
-| `--no-default-features` | Linux 下的 `nativetun`、`doctor`、`export`、`version` |
+| `--no-default-features` | Linux、macOS 和 Windows 下的 `nativetun`、`doctor`、`export`、`version` |
 | 默认（不加参数） | 以上全部，外加 `register`、`enroll`、`account`、`l4-socks`、`l4-http-proxy` |
 | `--features netstack` 或 `--all-features` | 以上全部，外加 `socks`、`http-proxy` 与 `doctor --probe` |
 
@@ -42,7 +42,7 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 
 | 子命令 | 传输方式与用途 | 目标域名默认 DNS |
 | --- | --- | --- |
-| `nativetun` | 基于 CONNECT-IP 的 Linux TUN 网卡，支持路由 IPv4 与 IPv6 | 由操作系统管理 |
+| `nativetun` | 基于 CONNECT-IP 的原生 TUN 网卡，支持路由 IPv4 与 IPv6 | 由操作系统管理 |
 | `l4-socks` | 多路复用 HTTP/3 或 HTTP/2 流上的 SOCKS5 CONNECT，仅支持 TCP | 宿主机直连 Quad9 |
 | `l4-http-proxy` | 同上 L4 传输上的明文 HTTP/1 与 HTTPS CONNECT 代理 | 宿主机直连 Quad9 |
 | `socks` | 基于 CONNECT-IP 的用户态 TCP 与 SOCKS5 UDP ASSOCIATE | 隧道内请求 Quad9 |
@@ -58,6 +58,16 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 - SOCKS5 UDP 关联的生命周期与对应的 TCP 控制连接绑定，且仅接受单一客户端地址与端口。`--udp-timeout 60s` 会在上游 socket 空闲超时后将其关闭，收到下一条数据报时自动重建；设为 0 可禁用超时。仅支持未分片且长度不超过内层 MTU 的 SOCKS 数据报。
 - 每个 UDP 关联最多同时执行 4 次 DNS 解析；发往同一域名和端口的数据报会合并共享进行中的解析并保持提交顺序。等待 DNS（含排队等待解析槽位）的数据报上限为 64 个。队列溢出与发送失败都会记录在[用户态计数器](SETUP_NOTES.md#userspace-counters)中。
 - L4 模式按需建立共享的 HTTP/3 或 HTTP/2 会话。每条 TCP 连接独占一条流，独立控制流量。收到 `GOAWAY` 后，已有流继续优雅排空，新拨号会开启新会话。最多允许 4 条正在排空的旧会话与 1 条新会话共存；若全部 5 条均处于排空状态，新拨号会立即失败（返回 HTTP 503、SOCKS general failure 或 Rust 的 `WouldBlock`），待有槽位释放后自动恢复。会话中断会终止其上所有活跃 TCP 流，客户端绝不会重放应用层数据，也绝不会降级直连宿主机 TCP。
+
+## 原生 TUN
+
+所有构建都支持 `nativetun`。程序配置 MTU 和已启用的 IPv4 /32、IPv6 /128 地址，默认路由和 DNS 由你管理。使用 `-I`、`--no-iproute2` 或 `--no-auto-config` 可跳过接口自动配置。只有 Linux 支持 `--persist`。
+
+- [Linux](SETUP_NOTES.md#native-tun-on-linux) 需要 `/dev/net/tun` 和网络管理权限。
+- [macOS](SETUP_NOTES.md#native-tun-on-macos) 使用 `sudo ./usque-rs -c config.json nativetun`。省略 `-n` 或传 `-n utun` 时由内核分配名称。用日志中的实际接口名替换 `utun7`，可用 `sudo route add -host 1.1.1.1 -interface utun7` 只测试一个目标。
+- [Windows](SETUP_NOTES.md#native-tun-on-windows) 需要管理员权限。将与程序架构匹配的 [wintun.dll](https://www.wintun.net/) 放在可执行文件旁，或用 `--wintun-dll PATH` 指定。运行 `.\usque-rs.exe -c config.json nativetun`，默认网卡名为 `usque`。可用 `netsh interface ipv4 add route 1.1.1.1/32 usque store=active` 添加临时路由。
+
+测试前先确认没有同目标的主机路由，并确保外层连接仍走原有出口。测试后按上述平台链接中的步骤清理。
 
 ## 检查与管理设备
 
@@ -114,7 +124,7 @@ HTTP/2 读取 Go v5 的 `endpoint_h2_v4`，缺省时使用 `162.159.198.2`。使
 - `-k 30s` 控制 keepalive 周期（设为 0 禁用），默认空闲超时 90 秒；时长参数支持纯秒数或带单位写法（如 `500ms`）。IP 隧道会在建连期间暂存首个触发数据包、以有界指数退避重连，并自动淘汰过期流量。`--always-reconnect` 启动即建连并在空闲时持续重连；`--stats-period 0` 关闭周期统计日志。
 - 可选的 `--on-connect` 和 `--on-disconnect` 可执行文件会在受限环境变量中接收[连接上下文](SETUP_NOTES.md#hooks)。TUN 与用户态 IP 模式按会话触发 Hook，L4 模式按选中的连接流触发。
 
-端口转发和 Windows 原生 TUN 尚未实现。行为验证与性能基准方法请参见 [docs/validation.md](docs/validation.md)。
+端口转发尚未实现。行为验证与性能基准方法请参见 [docs/validation.md](docs/validation.md)。
 
 ## 项目状态
 

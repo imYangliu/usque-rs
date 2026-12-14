@@ -1,6 +1,6 @@
 # Setup and operations
 
-The proxy commands and `doctor` run without root. Only native TUN and the isolated kernel tests require Linux TUN support. Keep the device file private. Use a separate client directory for experiments.
+The proxy commands and `doctor` run without root. Native TUN requires elevated privileges. The isolated Linux kernel tests require Linux TUN support. Keep the device file private. Use a separate client directory for experiments.
 
 ## Build
 
@@ -12,7 +12,9 @@ sudo apt-get install build-essential cmake ninja-build perl pkg-config golang-go
 cargo build --locked --release --all-features
 ```
 
-On macOS, use Xcode Command Line Tools, CMake, Ninja and a Rust toolchain. If bindgen cannot find libclang, set `LIBCLANG_PATH` to the directory containing your toolchain's libclang. Native TUN is Linux-only. See the [build choices](README.md#choose-a-build) for smaller binaries.
+On macOS, use Xcode Command Line Tools, CMake, Ninja and a Rust toolchain. If bindgen cannot find libclang, set `LIBCLANG_PATH` to the directory containing your toolchain's libclang.
+
+On Windows, build with the MSVC Rust toolchain from an x64 Visual Studio developer shell with the C++ tools and Windows SDK. Make CMake, Ninja, NASM, Perl and LLVM available. Set `$env:CMAKE_GENERATOR = "Ninja"` and `$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"` in PowerShell. Run `cargo build --locked --release --all-features`. See the [build choices](README.md#choose-a-build) for smaller binaries.
 
 Linux musl builds target static deployment. The release workflow builds full and TUN-only binaries for x86-64 and AArch64. Smaller router targets retain the default feature set. Choose the ABI that matches the firmware, including its floating-point ABI. ARMv7 uses hard float. The other two 32-bit ARM archives use soft float. MIPSel is little-endian. A static binary still needs a compatible CPU, kernel and TUN driver.
 
@@ -38,7 +40,7 @@ HTTP/3 uses UDP by default. If the uplink only allows TCP, try HTTP/2 explicitly
 ```sh
 usque-rs -c config.json doctor --http2 --json
 usque-rs -c config.json doctor --http2 --probe --json  # netstack
-usque-rs -c config.json nativetun --http2 --always-reconnect -n warp0
+usque-rs -c config.json nativetun --http2 --always-reconnect
 ```
 
 All builds include HTTP/2. The same flag works on all four proxy commands. The client connects to `endpoint_h2_v4` or its default `162.159.198.2`. For outer IPv6, `--http2 -6` requires `endpoint_h2_v6`. Use a bare IP address in either field. Set the TCP port with `-P` (default 443) and override SNI with `-s` only when required. Keep the selected TCP endpoint reachable via the original uplink.
@@ -67,6 +69,47 @@ sudo ip -6 route del 2606:4700:4700::1111/128 dev warp6
 Keep a route to the outer MASQUE endpoint via the original uplink. Protect management and SSH paths before adding wider routes. A separate routing table or network namespace is a useful staging area. Leave `--persist` off for temporary tests. A persistent interface remains after exit and requires explicit cleanup. With `-I` or `--no-iproute2`, configure link state, addresses, MTU and routing yourself. Use the same MTU on the link and command line.
 
 The default is on-demand connection. The first packet is held during setup within the connection deadline. `--always-reconnect` dials immediately and keeps reconnecting while idle. Backoff starts at `--reconnect-delay` with a 50 ms floor, grows exponentially up to the larger of 30 seconds and the configured delay, and resets after received traffic or a stable session.
+
+## Native TUN on macOS
+
+Run as root with `sudo`. The kernel selects a free `utunN` when you omit `-n` or pass `-n utun`. Use `-n utun7` only if that number is free. Read the actual name from the startup log.
+
+```sh
+sudo ./usque-rs -c config.json nativetun --always-reconnect
+```
+
+The client uses `/sbin/ifconfig` to set the enabled addresses (IPv4 /32, IPv6 /128), MTU and link state. In another terminal, substitute your actual interface below. Check the current path first. Skip the test if a host route already exists or this destination carries management, DNS or outer tunnel traffic. Run the probe and removal only if the addition succeeds.
+
+```sh
+ifconfig utun7
+route -n get 1.1.1.1
+sudo route add -host 1.1.1.1 -interface utun7
+curl --noproxy '*' --max-time 10 https://1.1.1.1/cdn-cgi/trace
+sudo route delete -host 1.1.1.1 -interface utun7
+```
+
+## Native TUN on Windows
+
+Use an Administrator PowerShell window. Obtain the signed [Wintun archive](https://www.wintun.net/) and select `wintun.dll` for the executable architecture. Supply a trusted file with `--wintun-dll`, or place it beside `usque-rs.exe` or in a trusted absolute directory on `PATH`. The executable directory takes priority over `PATH`.
+
+```powershell
+.\usque-rs.exe -c config.json nativetun --wintun-dll C:\Tools\Wintun\wintun.dll --always-reconnect
+```
+
+Use a dedicated, free adapter name. The default is `usque`. `-n "My VPN"` also works. Names must contain 1–64 characters and cannot be numeric indices or contain quotes, controls, `=` or outer whitespace. The client uses [netsh](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-interface) with `store=active` for enabled addresses and MTUs. Setting a static address can replace prior IPv4 settings. The client stops before this step if the adapter has an IPv4 gateway or the gateway check fails. Use `-I` to retain manual settings.
+
+In another elevated window, check for an existing /32 route and choose an unused destination that is separate from DNS, management and the outer endpoint. Use the logged adapter name. Remove only the route you successfully added.
+
+```powershell
+Get-NetIPAddress -InterfaceAlias usque
+Get-NetIPInterface -InterfaceAlias usque
+Get-NetRoute -DestinationPrefix 1.1.1.1/32 -ErrorAction SilentlyContinue
+netsh interface ipv4 add route 1.1.1.1/32 usque store=active
+curl.exe --noproxy "*" --max-time 10 https://1.1.1.1/cdn-cgi/trace
+netsh interface ipv4 delete route 1.1.1.1/32 usque store=active
+```
+
+On both platforms, `-I`, `--no-iproute2` and `--no-auto-config` open the device without assigning addresses, changing MTU or running configuration commands. Set the same MTU manually. `-F` disables inner IPv4 and `-S` disables inner IPv6. Neither platform accepts `--persist`. The client does not install default routes or set DNS. The OS may create connected routes for local addresses. Stop the client with Ctrl+C.
 
 ## OpenWrt IPv6 gateway
 
