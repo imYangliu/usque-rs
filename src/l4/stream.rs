@@ -22,7 +22,56 @@ use tokio_util::sync::PollSender;
 const CHUNK: usize = 16 * 1024;
 const DEPTH: usize = 4;
 
-pub struct Stream {
+pub struct Stream(Backend);
+
+enum Backend {
+    Http3(Http3),
+    Http2(super::http2::Stream),
+}
+
+impl Stream {
+    pub(super) fn http2(stream: super::http2::Stream) -> Self {
+        Self(Backend::Http2(stream))
+    }
+
+    fn io(&mut self) -> Pin<&mut (dyn ByteStream + '_)> {
+        match &mut self.0 {
+            Backend::Http3(stream) => Pin::new(stream),
+            Backend::Http2(stream) => Pin::new(stream),
+        }
+    }
+}
+
+trait ByteStream: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> ByteStream for T {}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.io().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.io().poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io().poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io().poll_shutdown(cx)
+    }
+}
+
+struct Http3 {
     wake: Arc<Ready>,
     id: u64,
     reads: mpsc::Receiver<Bytes>,
@@ -49,7 +98,7 @@ pub(super) fn pair(wake: Arc<Ready>, id: u64) -> (Stream, Pump) {
     let (reads, down) = mpsc::channel(DEPTH);
     let (sent, fin) = oneshot::channel();
     let stalled = Arc::new(AtomicBool::new(false));
-    let stream = Stream {
+    let stream = Http3 {
         stalled: stalled.clone(),
         wake,
         id,
@@ -69,14 +118,14 @@ pub(super) fn pair(wake: Arc<Ready>, id: u64) -> (Stream, Pump) {
         eof: false,
         fin: Some(sent),
     };
-    (stream, pump)
+    (Stream(Backend::Http3(stream)), pump)
 }
 
 fn reset() -> io::Error {
     io::Error::from(io::ErrorKind::ConnectionReset)
 }
 
-impl AsyncRead for Stream {
+impl AsyncRead for Http3 {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -101,7 +150,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl Stream {
+impl Http3 {
     fn enqueue(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<()>> {
         ready!(self.writes.poll_reserve(cx)).map_err(|_| reset())?;
         self.writes
@@ -112,7 +161,7 @@ impl Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl AsyncWrite for Http3 {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -146,7 +195,7 @@ impl AsyncWrite for Stream {
     }
 }
 
-impl Drop for Stream {
+impl Drop for Http3 {
     fn drop(&mut self) {
         self.reads.close();
         self.wake.mark(self.id);

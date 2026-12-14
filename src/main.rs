@@ -41,7 +41,7 @@ use std::time::Duration;
 use usque_rs::{
     config::Config,
     tls,
-    transport::{CongestionControl, Options, IP_SNI},
+    transport::{CongestionControl, Options, Transport, IP_SNI},
     tunnel::{IpLink, Tunnel},
 };
 
@@ -59,7 +59,7 @@ use usque_rs::{register, tls::KeyType};
 struct Cli {
     #[arg(short, long, global = true, default_value = "config.json")]
     config: String,
-    /// Restrict QUIC to the X25519MLKEM768 hybrid group.
+    /// Restrict outer TLS to the X25519MLKEM768 hybrid group.
     #[arg(long, global = true)]
     require_pq: bool,
     #[command(subcommand)]
@@ -115,11 +115,11 @@ enum Commands {
     #[command(name = "nativetun")]
     NativeTun(TunArgs),
     #[cfg(feature = "l4")]
-    /// TCP-only SOCKS5 via HTTP/3 CONNECT (default port 1080).
+    /// TCP-only SOCKS5 via HTTP/3 or HTTP/2 CONNECT (default port 1080).
     #[command(name = "l4-socks")]
     L4Socks(L4Args),
     #[cfg(feature = "l4")]
-    /// HTTP and HTTPS proxy via HTTP/3 CONNECT (default port 8000).
+    /// HTTP and HTTPS proxy via HTTP/3 or HTTP/2 CONNECT (default port 8000).
     #[command(name = "l4-http-proxy")]
     L4HttpProxy(L4Args),
     #[cfg(feature = "netstack")]
@@ -156,33 +156,51 @@ fn payload_cap(s: &str) -> Result<u16, String> {
 struct Network {
     #[arg(short='P',long,default_value_t=443,value_parser=clap::value_parser!(u16).range(1..))]
     connect_port: u16,
-    /// Use IPv6 for the outer QUIC connection.
+    /// Use HTTP/2 over TLS/TCP instead of HTTP/3 over QUIC.
+    #[arg(long)]
+    http2: bool,
+    /// Use IPv6 for the outer connection.
     #[arg(short = '6', long)]
     ipv6: bool,
     #[arg(short, long)]
     sni_address: Option<String>,
-    /// Idle period before sending QUIC PING. Zero disables keepalive.
+    /// Idle period before sending PING. Zero disables keepalive.
     #[arg(short,long,default_value="30s",value_parser=duration)]
     keepalive_period: Duration,
     #[arg(long,default_value="90s",value_parser=duration)]
     idle_timeout: Duration,
     #[arg(long,default_value="15s",value_parser=duration)]
     connect_timeout: Duration,
-    /// Maximum UDP payload to probe, 0 selects 1452. Go's -i sets this cap here.
+    /// HTTP/3 only. Maximum UDP payload to probe, 0 selects 1452. Go's -i sets this cap here.
     #[arg(short='i',long,visible_alias="initial-packet-size",default_value_t=1452,value_parser=payload_cap)]
     max_udp_payload: u16,
-    /// Use a fixed UDP payload limit.
+    /// HTTP/3 only. Use a fixed UDP payload limit.
     #[arg(long)]
     no_pmtud: bool,
-    /// QUIC congestion controller. BBR2 uses paced UDP transmission.
+    /// HTTP/3 only. QUIC congestion controller. BBR2 uses paced UDP transmission.
     #[arg(long, value_enum, default_value = "cubic")]
     congestion_control: CongestionControl,
 }
 
 impl Network {
+    const fn transport(&self) -> Transport {
+        if self.http2 {
+            Transport::Http2
+        } else {
+            Transport::Http3
+        }
+    }
+
     fn options(&self, cfg: &Config, sni: &str, require_pq: bool) -> Result<Options> {
         let opts = Options {
-            endpoint: cfg.endpoint(self.ipv6, self.connect_port)?,
+            transport: self.transport(),
+            endpoint: if self.http2 {
+                let endpoint = cfg.h2_endpoint(self.ipv6, self.connect_port)?;
+                log::info!("HTTP/2 selected, TCP endpoint {endpoint}");
+                endpoint
+            } else {
+                cfg.endpoint(self.ipv6, self.connect_port)?
+            },
             sni: self.sni_address.as_deref().unwrap_or(sni).to_owned(),
             keepalive: self.keepalive_period,
             idle_timeout: self.idle_timeout,
@@ -347,7 +365,7 @@ async fn diagnose(path: &str, args: &DoctorArgs, require_pq: bool) -> Result<ser
     cfg.validate_addresses(true, true)?;
     let opts = net.options(&cfg, IP_SNI, require_pq)?;
     let tls = tls::prepare_tls_material(&cfg)?;
-    let mut result = serde_json::json!({"ok":true,"configuration":"ok","device_key":format!("{:?}",tls.key_type()?),"offline":offline});
+    let mut result = serde_json::json!({"ok":true,"transport":opts.transport,"configuration":"ok","device_key":format!("{:?}",tls.key_type()?),"offline":offline});
     if !offline {
         let mut tunnel = Tunnel::connect(&tls, &opts, IpLink::default()).await?;
         result["key_exchange"] = tunnel.key_exchange().into();
@@ -448,7 +466,7 @@ async fn main() -> Result<()> {
                 if json {
                     println!(
                         "{}",
-                        serde_json::json!({"ok":false,"error":e.to_string(),"offline":offline})
+                        serde_json::json!({"ok":false,"transport":args.net.transport(),"error":e.to_string(),"offline":offline})
                     );
                 }
             }

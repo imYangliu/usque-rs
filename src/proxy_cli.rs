@@ -107,8 +107,9 @@ async fn listen(
     };
     settings.validate(args.bind)?;
     let listener = TcpListener::bind((args.bind, args.port.unwrap_or(default_port))).await?;
+    let transport = if args.net.http2 { "HTTP/2" } else { "HTTP/3" };
     log::info!(
-        "{name} listening on {} ({protocol}, {})",
+        "{name} listening on {} ({protocol} over {transport}, {})",
         listener.local_addr()?,
         settings.dns.description()
     );

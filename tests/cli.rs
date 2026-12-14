@@ -182,6 +182,7 @@ fn doctor_validates_ip_families_and_is_safe_for_json_consumers() {
         assert_eq!(output.status.success(), valid);
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["ok"], valid);
+        assert_eq!(result["transport"], "http3");
         for log in [&output.stdout, &output.stderr] {
             let text = String::from_utf8_lossy(log);
             for key in ["private_key", "access_token", "id"] {
@@ -455,4 +456,46 @@ fn account_commands_validate_credentials_and_secret_files_locally() {
     run(&args, "invalid license key");
     run(&["set", "secret-marker\n"], "invalid license key");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), cfg.to_string());
+}
+
+#[test]
+fn http2_modes_require_an_explicit_ipv6_endpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("http2.json");
+    let mut config = fixture();
+    config["endpoint_h2_v6"] = "".into();
+    std::fs::write(&path, config.to_string())?;
+    for mode in [
+        "doctor",
+        "nativetun",
+        #[cfg(feature = "l4")]
+        "l4-socks",
+        #[cfg(feature = "l4")]
+        "l4-http-proxy",
+        #[cfg(feature = "netstack")]
+        "socks",
+        #[cfg(feature = "netstack")]
+        "http-proxy",
+    ] {
+        let result = cli()
+            .arg("-c")
+            .arg(&path)
+            .args([
+                mode,
+                "--http2",
+                "-6",
+                "--no-pmtud",
+                "-i",
+                "1350",
+                "--congestion-control",
+                "bbr2",
+            ])
+            .output()?;
+        assert_eq!(result.status.code(), Some(1), "{mode}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("endpoint_h2_v6"),
+            "{result:?}"
+        );
+    }
+    Ok(())
 }

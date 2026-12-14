@@ -1,5 +1,6 @@
-//! One lazy HTTP/3 connection per client. Each TCP target has its own
+//! One lazy HTTP/3 or HTTP/2 connection per client. Each TCP target has its own
 //! flow-controlled CONNECT stream. Only its driver touches QUIC state.
+mod http2;
 mod ready;
 mod stream;
 use ready::Ready;
@@ -8,7 +9,7 @@ mod tests;
 
 use crate::{
     tls::TlsMaterial,
-    transport::{status, Options, Session},
+    transport::{status, Options, Session, Transport},
 };
 use quiche::h3;
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
@@ -24,8 +25,14 @@ const MAX_PENDING_RESETS: usize = 256;
 
 #[derive(Clone)]
 pub struct Client {
-    requests: mpsc::Sender<Request>,
+    backend: Backend,
     timeout: Duration,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Http3(mpsc::Sender<Request>),
+    Http2(Arc<http2::Client>),
 }
 
 type Reply = oneshot::Sender<io::Result<Stream>>;
@@ -45,13 +52,19 @@ fn disconnected() -> io::Error {
 }
 
 impl Client {
-    /// Create a client on the current Tokio runtime. The first dial starts QUIC.
+    /// Create a client on the current Tokio runtime. The first dial opens the session.
     pub fn new(tls: TlsMaterial, opts: Options) -> anyhow::Result<Self> {
         opts.validate()?;
-        let (requests, rx) = mpsc::channel(128);
         let timeout = opts.connect_timeout;
-        tokio::spawn(driver(tls, opts, rx));
-        Ok(Self { requests, timeout })
+        let backend = match opts.transport {
+            Transport::Http3 => {
+                let (requests, rx) = mpsc::channel(128);
+                tokio::spawn(driver(tls, opts, rx));
+                Backend::Http3(requests)
+            }
+            Transport::Http2 => Backend::Http2(Arc::new(http2::Client::new(tls, opts))),
+        };
+        Ok(Self { backend, timeout })
     }
 
     /// Only return a stream after the peer has accepted the CONNECT request.
@@ -60,8 +73,12 @@ impl Client {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         timeout(self.timeout, async {
+            let requests = match &self.backend {
+                Backend::Http2(client) => return client.connect(addr).await.map(Stream::http2),
+                Backend::Http3(requests) => requests,
+            };
             let (reply, result) = oneshot::channel();
-            self.requests
+            requests
                 .send(Request { addr, reply })
                 .await
                 .map_err(|_| disconnected())?;
