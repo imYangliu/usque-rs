@@ -176,6 +176,8 @@ async fn failed_save_after_rotation_never_discards_the_enrolled_key() -> Result<
         "test-only",
         &KeyType::P256.generate()?.ec_key()?.private_key_to_der()?,
     )?;
+    cfg.endpoint_h2_v4 = "192.0.2.2".into();
+    cfg.endpoint_h2_v6 = "2001:db8::2".into();
     cfg.extra.insert("future_field".to_owned(), json!(42));
     cfg.save(path)?;
     let (api, listener) = local().await?;
@@ -202,6 +204,8 @@ async fn failed_save_after_rotation_never_discards_the_enrolled_key() -> Result<
     assert_eq!(Config::load(path)?.private_key, cfg.private_key);
     api.enroll(path, Enrollment::Resume, None).await?;
     let final_cfg = Config::load(path)?;
+    assert_eq!(final_cfg.endpoint_h2_v4, cfg.endpoint_h2_v4);
+    assert_eq!(final_cfg.endpoint_h2_v6, cfg.endpoint_h2_v6);
     assert_eq!(final_cfg.extra, cfg.extra);
     assert_eq!(
         tls::prepare_tls_material(&final_cfg)?.key_type()?,

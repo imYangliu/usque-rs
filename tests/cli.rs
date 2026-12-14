@@ -158,7 +158,7 @@ fn fixture() -> serde_json::Value {
         "id":"sample-device", "access_token":"test-marker-never-display",
         "ipv4":"192.0.2.20", "ipv6":"2001:db8::20",
         "endpoint_v4":"192.0.2.1", "endpoint_v6":"2001:db8::1",
-        "endpoint_h2_v4":"192.0.2.2", "future_setting":17
+        "endpoint_h2_v4":"192.0.2.2", "endpoint_h2_v6":"2001:db8::2", "future_setting":17
     })
 }
 
@@ -212,6 +212,7 @@ fn export_converts_to_sec1_and_never_overwrites() {
     let result: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(result["future_setting"], 17);
     assert_eq!(result["endpoint_h2_v4"], cfg["endpoint_h2_v4"]);
+    assert_eq!(result["endpoint_h2_v6"], cfg["endpoint_h2_v6"]);
     let der = STANDARD
         .decode(result["private_key"].as_str().unwrap())
         .unwrap();

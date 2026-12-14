@@ -110,6 +110,8 @@ impl Api {
                 &original.access_token,
                 &key.ec_key()?.private_key_to_der()?,
             )?;
+            cfg.endpoint_h2_v4 = original.endpoint_h2_v4;
+            cfg.endpoint_h2_v6 = original.endpoint_h2_v6;
             cfg.extra = original.extra;
             if cfg.license.is_empty() {
                 cfg.license = original.license;
