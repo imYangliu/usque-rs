@@ -31,6 +31,16 @@ use std::{
 pub use udp::Udp;
 pub(crate) use udp::{fits as udp_fits, UDP_BURST};
 
+/// Fixed per-socket buffering. The default preserves the existing TCP windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TcpBuffers {
+    /// 128 KiB receive, 64 KiB send.
+    #[default]
+    Standard,
+    /// 32 KiB receive, 16 KiB send. May limit throughput on long paths.
+    Compact,
+}
+
 #[derive(Clone)]
 pub struct Stack(Arc<Mutex<State>>);
 
@@ -40,6 +50,7 @@ struct Ports(HashSet<u16>);
 struct State {
     iface: Interface,
     sockets: SocketSet<'static>,
+    tcp_buffers: TcpBuffers,
     tcp_ports: Ports,
     udp_ports: Ports,
     outbound: device::Queue,
@@ -57,6 +68,15 @@ impl Stack {
         v4: Option<Ipv4Addr>,
         v6: Option<Ipv6Addr>,
         mtu: usize,
+    ) -> Result<(Stack, VirtualTun)> {
+        Self::with_tcp_buffers(v4, v6, mtu, TcpBuffers::default())
+    }
+
+    pub fn with_tcp_buffers(
+        v4: Option<Ipv4Addr>,
+        v6: Option<Ipv6Addr>,
+        mtu: usize,
+        tcp_buffers: TcpBuffers,
     ) -> Result<(Stack, VirtualTun)> {
         crate::tunnel::IpLink::userspace(mtu, v4.is_some(), v6.is_some())?;
         ensure!(
@@ -99,6 +119,7 @@ impl Stack {
         let stack = Self(Arc::new(Mutex::new(State {
             iface,
             sockets: SocketSet::new(Vec::new()),
+            tcp_buffers,
             tcp_ports: Ports::default(),
             udp_ports: Ports::default(),
             outbound: device::Queue::default(),

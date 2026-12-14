@@ -52,9 +52,13 @@ impl Stack {
         let mut state = self.state();
         state.reap();
         let port = state.tcp_ports.reserve(port)?;
+        let (rx, tx) = match state.tcp_buffers {
+            super::TcpBuffers::Standard => (128, 64),
+            super::TcpBuffers::Compact => (32, 16),
+        };
         let mut socket = Socket::new(
-            SocketBuffer::new(vec![0; 128 * 1024]),
-            SocketBuffer::new(vec![0; 64 * 1024]),
+            SocketBuffer::new(vec![0; rx * 1024]),
+            SocketBuffer::new(vec![0; tx * 1024]),
         );
         socket.set_congestion_control(CongestionControl::Cubic);
         socket.set_nagle_enabled(false);

@@ -164,6 +164,9 @@ pub(super) struct IpProxyArgs {
     /// Userspace TCP uses a fixed MSS. IPv6 requires 1280.
     #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(576..=1280))]
     mtu: u16,
+    /// Per-connection userspace TCP buffer sizes.
+    #[arg(long, value_enum, default_value = "standard")]
+    tcp_buffers: usque_rs::netstack::TcpBuffers,
     /// Reopen the tunnel UDP socket on demand after this idle period. Zero disables expiry.
     #[arg(long,default_value="60s",value_parser=duration)]
     udp_timeout: Duration,
@@ -189,10 +192,11 @@ pub(super) async fn run_ip_proxy(
     cfg.validate_addresses(v4, v6)?;
     let mtu = usize::from(args.mtu);
     let link = IpLink::userspace(mtu, v4, v6)?;
-    let (stack, mut dev) = Stack::new(
+    let (stack, mut dev) = Stack::with_tcp_buffers(
         v4.then(|| cfg.ipv4.parse()).transpose()?,
         v6.then(|| cfg.ipv6.parse()).transpose()?,
         mtu,
+        args.tcp_buffers,
     )?;
     let dns = if common.system_dns || common.local_dns == Some(true) {
         ensure!(

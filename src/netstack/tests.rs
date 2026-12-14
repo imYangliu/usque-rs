@@ -51,7 +51,19 @@ async fn udp_crosses_both_families_and_releases_ports() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn tcp_connect_and_half_close_preserve_data_and_reject_closed_ports() -> anyhow::Result<()> {
-    let (a, left) = pair(10)?;
+    for buffers in [TcpBuffers::Standard, TcpBuffers::Compact] {
+        check_tcp_transfer(buffers).await?;
+    }
+    Ok(())
+}
+
+async fn check_tcp_transfer(buffers: TcpBuffers) -> anyhow::Result<()> {
+    let (a, left) = Stack::with_tcp_buffers(
+        Some([192, 0, 2, 10].into()),
+        Some("2001:db8::10".parse()?),
+        1280,
+        buffers,
+    )?;
     let (b, right) = pair(11)?;
     let task = tokio::spawn(bridge(left, right));
     timeout(Duration::from_secs(3), async {

@@ -6,6 +6,42 @@ fn cli() -> Command {
     )
 }
 
+#[cfg(feature = "netstack")]
+#[test]
+fn only_ip_proxies_accept_compact_tcp_buffers() {
+    for mode in [
+        "socks",
+        "http-proxy",
+        "l4-socks",
+        "l4-http-proxy",
+        "nativetun",
+    ] {
+        let run = |profile: &str| {
+            cli()
+                .args([
+                    "-c",
+                    "/nonexistent-usque-file",
+                    mode,
+                    "--tcp-buffers",
+                    profile,
+                ])
+                .output()
+                .unwrap()
+                .status
+                .code()
+        };
+        let expected = if matches!(mode, "socks" | "http-proxy") {
+            1 // Parsed successfully, then failed to open the config.
+        } else {
+            2 // Rejected by clap.
+        };
+        for profile in ["compact", "standard"] {
+            assert_eq!(run(profile), Some(expected), "{mode} {profile}");
+        }
+        assert_eq!(run("unknown"), Some(2));
+    }
+}
+
 #[test]
 fn compatibility_flags_parse_before_or_after_the_command() {
     for args in [
