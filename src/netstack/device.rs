@@ -14,6 +14,18 @@ use tokio::{
 
 const QUEUE_LIMIT: usize = 64;
 
+#[derive(Default)]
+pub(super) struct Queue {
+    packets: VecDeque<Vec<u8>>,
+    pub(super) dropped: u64,
+}
+
+impl Queue {
+    pub(super) fn len(&self) -> usize {
+        self.packets.len()
+    }
+}
+
 pub struct VirtualTun {
     stack: Stack,
     timer: Pin<Box<Sleep>>,
@@ -21,16 +33,12 @@ pub struct VirtualTun {
 
 pub(super) struct Link<'a> {
     mtu: usize,
-    outbound: &'a mut VecDeque<Vec<u8>>,
+    outbound: &'a mut Queue,
     inbound: Option<&'a [u8]>,
 }
 
 impl<'a> Link<'a> {
-    pub(super) fn new(
-        mtu: usize,
-        outbound: &'a mut VecDeque<Vec<u8>>,
-        inbound: Option<&'a [u8]>,
-    ) -> Self {
+    pub(super) fn new(mtu: usize, outbound: &'a mut Queue, inbound: Option<&'a [u8]>) -> Self {
         Self {
             mtu,
             outbound,
@@ -40,7 +48,7 @@ impl<'a> Link<'a> {
 }
 
 pub(super) struct Receive<'a>(&'a [u8]);
-pub(super) struct Send<'a>(&'a mut VecDeque<Vec<u8>>);
+pub(super) struct Send<'a>(&'a mut Queue);
 impl RxToken for Receive<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(self.0)
@@ -51,7 +59,9 @@ impl TxToken for Send<'_> {
         let mut data = vec![0; len];
         let result = f(&mut data);
         if self.0.len() < QUEUE_LIMIT {
-            self.0.push_back(data);
+            self.0.packets.push_back(data);
+        } else {
+            self.0.dropped += 1;
         }
         result
     }
@@ -108,11 +118,11 @@ impl AsyncRead for VirtualTun {
         let this = self.get_mut();
         let mut guard = this.stack.state();
         let state = &mut *guard;
-        if state.outbound.is_empty() {
+        if state.outbound.packets.is_empty() {
             state.reader = Some(cx.waker().clone());
             state.reap();
             state.egress();
-            if state.outbound.is_empty() {
+            if state.outbound.packets.is_empty() {
                 let delay = state.iface.poll_delay(state.now(), &state.sockets);
                 let cleanup =
                     (!state.closing.is_empty()).then(|| smoltcp::time::Duration::from_secs(1));
@@ -129,7 +139,7 @@ impl AsyncRead for VirtualTun {
                 return Poll::Pending;
             }
         }
-        let packet = state.outbound.pop_front().unwrap();
+        let packet = state.outbound.packets.pop_front().unwrap();
         if packet.len() > buf.remaining() {
             return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         }
@@ -159,4 +169,24 @@ impl AsyncWrite for VirtualTun {
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn queue_counts_only_forced_replies_when_full() -> anyhow::Result<()> {
+    let (stack, _dev) = Stack::new(Some([192, 0, 2, 10].into()), None, 1280)?;
+    {
+        let mut state = stack.state();
+        let mut link = Link::new(1280, &mut state.outbound, Some(&[0; 32]));
+        let now = Instant::from_millis(0);
+        for _ in 0..QUEUE_LIMIT {
+            link.transmit(now).unwrap().consume(40, |buf| buf.fill(1));
+        }
+        // Ordinary egress receives backpressure. Only receive() must
+        // supply a TxToken when the queue is already full.
+        assert!(link.transmit(now).is_none());
+        link.receive(now).unwrap().1.consume(40, |buf| buf.fill(2));
+        assert_eq!(state.outbound.len(), QUEUE_LIMIT);
+    }
+    assert_eq!(stack.counters().device_queue_full, 1);
+    Ok(())
 }

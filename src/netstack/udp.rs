@@ -7,23 +7,40 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Maximum number of packets retained for one SOCKS association's DNS
+/// requests. The receive ring can accommodate an equally large reply burst.
+pub(crate) const UDP_BURST: usize = 64;
+
 pub struct Udp {
     stack: Stack,
     handle: SocketHandle,
     port: u16,
 }
 
+pub(crate) fn fits(mtu: usize, target: SocketAddr, len: usize) -> bool {
+    let overhead = if target.is_ipv4() { 28 } else { 48 };
+    len <= mtu - overhead
+}
+
 impl Stack {
     pub fn udp(&self, port: u16) -> io::Result<Udp> {
+        self.bind_udp(port, 16)
+    }
+
+    pub(crate) fn udp_relay(&self) -> io::Result<Udp> {
+        self.bind_udp(0, UDP_BURST)
+    }
+
+    fn bind_udp(&self, port: u16, rx_packets: usize) -> io::Result<Udp> {
         let mut state = self.state();
         let port = state.udp_ports.reserve(port)?;
-        let buffer = || {
+        let buffer = |packets| {
             PacketBuffer::new(
-                vec![PacketMetadata::EMPTY; 16],
-                vec![0; state.mtu.clamp(4096, 65535) * 4],
+                vec![PacketMetadata::EMPTY; packets],
+                vec![0; (state.mtu * packets).max(16 * 1024)],
             )
         };
-        let mut socket = Socket::new(buffer(), buffer());
+        let mut socket = Socket::new(buffer(rx_packets), buffer(16));
         if socket.bind(port).is_err() {
             state.udp_ports.release(port);
             return Err(io::ErrorKind::AddrInUse.into());
@@ -48,8 +65,7 @@ impl DnsUdpSocket for Udp {
     ) -> Poll<io::Result<usize>> {
         let mut state = self.stack.state();
         state.check(target)?;
-        let overhead = if target.is_ipv4() { 28 } else { 48 };
-        if buf.len() > state.mtu - overhead {
+        if !fits(state.mtu, target, buf.len()) {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
         let socket = state.sockets.get_mut::<Socket>(self.handle);

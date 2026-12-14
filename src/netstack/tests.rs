@@ -158,7 +158,12 @@ async fn socks_udp_ties_the_relay_to_its_control_connection_and_one_client() -> 
         udp_timeout: Duration::from_millis(100),
         ..Settings::default()
     };
-    let task = tokio::spawn(proxy::serve(listener, a, settings, std::future::pending()));
+    let task = tokio::spawn(proxy::serve(
+        listener,
+        a.clone(),
+        settings,
+        std::future::pending(),
+    ));
     timeout(Duration::from_secs(4), async {
         let mut tcp = TcpStream::connect(addr).await?;
         tcp.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -181,6 +186,12 @@ async fn socks_udp_ties_the_relay_to_its_control_connection_and_one_client() -> 
         other.send_to(&frame, relay).await?;
         frame[2] = 1;
         client.send_to(&frame, relay).await?;
+        client
+            .send_to(&[0, 0, 0, 3, 1, b'?', 0, 53, 7], relay)
+            .await?;
+        let mut big = vec![0, 0, 0, 1, 192, 0, 2, 11, 0x14, 0xe9];
+        big.resize(10 + 1253, 7);
+        client.send_to(&big, relay).await?;
         assert!(
             timeout(Duration::from_millis(180), server.recv_from(&mut data))
                 .await
@@ -193,6 +204,17 @@ async fn socks_udp_ties_the_relay_to_its_control_connection_and_one_client() -> 
         server.send_to(&[9], peer2).await?;
         let n = client.recv(&mut data).await?;
         assert_eq!(data[n - 1], 9);
+        assert_eq!(
+            a.counters(),
+            Counters {
+                udp_sent: 2,
+                udp_rejected_peer: 1,
+                udp_invalid: 1,
+                udp_dns_failed: 1,
+                udp_too_large: 1,
+                ..Default::default()
+            }
+        );
         drop(tcp);
         tokio::time::sleep(Duration::from_millis(50)).await;
         client.send_to(&frame, relay).await?;
@@ -205,6 +227,97 @@ async fn socks_udp_ties_the_relay_to_its_control_connection_and_one_client() -> 
     })
     .await??;
     bridge.abort();
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_dns_preserves_a_burst_of_socks_datagrams() -> anyhow::Result<()> {
+    use crate::proxy::{self, Dns, Settings};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    let (stack, mut link) = pair(10)?;
+    let (server, mut remote) = pair(11)?;
+    let echo = server.udp(5353)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let dns = UdpSocket::bind("127.0.0.1:0").await?;
+    let settings = Settings {
+        dns: Dns::custom(&[dns.local_addr()?], Duration::from_secs(2))?,
+        ..Settings::default()
+    };
+    let resolver = tokio::spawn(async move {
+        let mut query = [0; 1500];
+        loop {
+            let (n, peer) = dns.recv_from(&mut query).await.unwrap();
+            let response =
+                crate::test_peer::dns_reply(&query[..n], &["192.0.2.11".parse().unwrap()], false);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            dns.send_to(&response, peer).await.unwrap();
+        }
+    });
+    let task = tokio::spawn(proxy::serve(
+        listener,
+        stack.clone(),
+        settings,
+        std::future::pending(),
+    ));
+    timeout(Duration::from_secs(5), async {
+        let mut control = TcpStream::connect(addr).await?;
+        control
+            .write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await?;
+        let mut ack = [0; 12];
+        control.read_exact(&mut ack).await?;
+        assert_eq!(&ack[..6], &[5, 0, 5, 0, 0, 1]);
+        let relay = SocketAddr::new(addr.ip(), u16::from_be_bytes([ack[10], ack[11]]));
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut buffer = [0; 1500];
+        for count in [1u8, 4, 8, 32] {
+            let name = format!("burst-{count}.example.org.");
+            let mut frame = vec![0, 0, 0, 3, name.len() as u8];
+            frame.extend_from_slice(name.as_bytes());
+            frame.extend_from_slice(&[0x14, 0xe9, 0]);
+            for i in 0..count {
+                *frame.last_mut().unwrap() = i;
+                client.send_to(&frame, relay).await?;
+            }
+            let mut replies = Vec::new();
+            for i in 0..count {
+                let n = timeout(Duration::from_secs(1), link.read(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| panic!("missing packet {i} of {count}"))?;
+                assert_eq!(&buffer[16..20], &[192, 0, 2, 11]);
+                assert_eq!(&buffer[22..24], &[0x14, 0xe9]);
+                assert_eq!(&buffer[28..n], &[i]);
+                remote.write_all(&buffer[..n]).await?;
+                let (len, src) = echo.recv_from(&mut buffer).await?;
+                echo.send_to(&buffer[..len], src).await?;
+                let n = remote.read(&mut buffer).await?;
+                replies.push(buffer[..n].to_vec());
+            }
+            // Deliver the entire reply burst before yielding to the relay.
+            for reply in replies {
+                link.write_all(&reply).await?;
+            }
+            for i in 0..count {
+                let n = timeout(Duration::from_secs(1), client.recv(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| panic!("missing reply {i} of {count}"))?;
+                assert_eq!(&buffer[..n], &[0, 0, 0, 1, 192, 0, 2, 11, 0x14, 0xe9, i]);
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(
+        stack.counters(),
+        Counters {
+            udp_sent: 45,
+            udp_coalesced: 41,
+            ..Counters::default()
+        }
+    );
+    resolver.abort();
     task.abort();
     Ok(())
 }

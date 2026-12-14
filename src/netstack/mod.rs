@@ -1,6 +1,8 @@
 //! In-process IP device. Socket operations and the CONNECT-IP driver share
 //! a synchronous lock only for short smoltcp calls, never over an await.
 //! The TUN reader drives egress and retransmission timers on demand.
+mod counters;
+pub use counters::Counters;
 mod device;
 mod resolver;
 pub use resolver::TunnelRuntime;
@@ -27,6 +29,7 @@ use std::{
     time::Duration,
 };
 pub use udp::Udp;
+pub(crate) use udp::{fits as udp_fits, UDP_BURST};
 
 #[derive(Clone)]
 pub struct Stack(Arc<Mutex<State>>);
@@ -39,7 +42,8 @@ struct State {
     sockets: SocketSet<'static>,
     tcp_ports: Ports,
     udp_ports: Ports,
-    outbound: VecDeque<Vec<u8>>,
+    outbound: device::Queue,
+    counters: Counters,
     closing: VecDeque<tcp::Closing>,
     reader: Option<Waker>,
     mtu: usize,
@@ -65,7 +69,7 @@ impl Stack {
         cfg.random_seed = u64::from_be_bytes(seed);
         let mut iface = Interface::new(
             cfg,
-            &mut device::Link::new(mtu, &mut VecDeque::new(), None),
+            &mut device::Link::new(mtu, &mut device::Queue::default(), None),
             Instant::from_millis(0),
         );
         iface.update_ip_addrs(|addresses| {
@@ -97,7 +101,8 @@ impl Stack {
             sockets: SocketSet::new(Vec::new()),
             tcp_ports: Ports::default(),
             udp_ports: Ports::default(),
-            outbound: VecDeque::new(),
+            outbound: device::Queue::default(),
+            counters: Counters::default(),
             closing: Default::default(),
             reader: None,
             mtu,

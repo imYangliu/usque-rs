@@ -214,8 +214,20 @@ pub(super) async fn run_ip_proxy(
         Mode::Http => "http-proxy",
     };
     let policy = args.tunnel.policy(link, cfg, name, String::new());
-    tokio::select! {
+    let counters = async {
+        if policy.stats_period.is_zero() {
+            return std::future::pending::<()>().await;
+        }
+        loop {
+            tokio::time::sleep(policy.stats_period).await;
+            stack.report();
+        }
+    };
+    let result = tokio::select! {
         result=tunnel::maintain(&mut dev,&tls,&opts,&policy,shutdown())=>result,
-        result=proxy::serve(listener,stack,settings,std::future::pending())=>result,
-    }
+        result=proxy::serve(listener,stack.clone(),settings,std::future::pending())=>result,
+        ()=counters=>unreachable!(),
+    };
+    stack.report();
+    result
 }
