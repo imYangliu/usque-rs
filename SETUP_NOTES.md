@@ -96,6 +96,17 @@ Supply an executable path with `--on-connect` or `--on-disconnect`. The client i
 
 IP hooks run in session order. A slow connect hook delays the first packet, so keep it short. L4 hooks use a separate bounded queue and reserve disconnect capacity before publishing each connect event. A full queue skips the pair and emits a warning. Forced termination may prevent a disconnect event. Avoid logging credentials or full application URLs from a hook.
 
+## Userspace TCP memory
+
+For many simultaneous TCP connections on a memory-constrained host, try `usque-rs socks --tcp-buffers compact` or `usque-rs http-proxy --tcp-buffers compact`. This setting also applies to TCP sockets opened by the userspace resolver. L4 and native TUN modes do not use these buffers.
+
+| TCP profile | Receive per socket | Send per socket | Capacity for 128 sockets |
+| --- | ---: | ---: | ---: |
+| `standard` (default) | 128 KiB | 64 KiB | 24 MiB |
+| `compact` | 32 KiB | 16 KiB | 6 MiB |
+
+Resident memory depends on pages touched, TLS, QUIC, queued data and the allocator. Compare both profiles after transferring the same data in both directions. Check one large transfer and a concurrent workload. Switch back to `--tcp-buffers standard` if throughput drops.
+
 ## Userspace counters
 
 The IP proxies log one aggregate `netstack` line every 30 seconds by default and at exit. Set `--stats-period 0` to suppress periodic output. The counters cover the lifetime of the virtual interface across reconnects. They contain no client addresses, target names, credentials or packet contents.

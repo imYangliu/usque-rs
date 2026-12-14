@@ -27,11 +27,16 @@ Run these targeted regressions with `cargo test --locked --all-features FILTER`.
 | `drain` | Four draining sessions still leave a fresh dial slot. Exhaustion fails promptly and freeing a slot permits a new request. |
 | `exhausted_l4` | Both CONNECT and ordinary HTTP respond with 503 when the shared driver is busy. The peer receives no extra requests. |
 | `flow_control` | One active stream transfers 1.2 million bytes beside 32 idle ones while respecting stream credit. |
+| `partial_reads_only` | Partial reads leave the driver asleep. Freeing queue space wakes a stalled driver once. Dropping the stream still wakes the driver. |
+| `tcp_connect_and_half_close` | Check data transfer, half-close and rejection of closed ports with both TCP profiles. |
+| `only_ip_proxies_accept` | Only `socks` and `http-proxy` accept the two TCP profiles. Unknown profiles fail to parse. |
 | `tx_buffer` | Packet storage stays at the same address through CONNECT-IP framing. Reused storage exposes only initialized bytes. |
 | `cold_virtual` | A single packet can start the tunnel. Dual-stack bursts retain packet sizes and sequence numbers. |
 | `transport::` | CUBIC is the default. A queued packet survives cancellation, the timer can be rearmed, and shutdown remains bounded. |
 
 For A/B work, use the same locked toolchain and release profile, isolate loopback traffic and alternate executable order. For L4, keep one stream busy among 1, 32, 128 and 256 open streams. Record process CPU time, p95 reply latency, resident memory and cancellation time. For the IP path, measure both small packets and near-MTU packets. If either build drops packets, report the missing count and repeat at a smaller window before comparing throughput. Record future QUIC release hints separately from actual sends. A controller that never supplies future times cannot demonstrate the pacing behavior.
+
+Measure L4 setup and steady traffic separately. For setup, record time to first byte on fresh connections. For steady traffic, warm up each TLS connection to the same destination, then time the same total bytes over one and four connections. Verify every response size. Measure small requests during bulk transfers and count timeouts as losses.
 
 ## Linux release archives
 
@@ -49,7 +54,7 @@ The checksum verifies the archive against the supplied list. Use the isolated ke
 
 ## Real Linux TUN without a WARP account
 
-Use a trusted checkout on a machine with Python 3, iproute2, util-linux, the standard `kill` command, `/dev/net/tun` and permission to create a network namespace. Run the script from a normal shell. It builds the tests as your user. It uses sudo for the three kernel tests if needed. These executables run with elevated privileges, including any external client explicitly supplied.
+Use a trusted checkout on a machine with Python 3, iproute2, util-linux, the standard `kill` command, `/dev/net/tun` and permission to create a network namespace. Run the script from a normal shell. It builds the tests as your user. It uses sudo for the four kernel tests if needed. These executables run with elevated privileges, including any external client explicitly supplied.
 
 ```sh
 python3 scripts/check_linux.py
@@ -61,7 +66,8 @@ Each test starts with a new network namespace. The only initial link is loopback
 
 1. Test native MTU handling on small, standard and jumbo interfaces.
 2. Launch the Rust CLI with automatic setup. Check dual-stack, IPv4-only and IPv6-only addresses, link MTU, link state, absence of a default route, SIGTERM and the opt-in persistent device. Remove the test device.
-3. Launch a client with `-I` against a local, pinned HTTP/3 peer. Configure the TUN inside the namespace and exchange sequenced UDP echoes over both IP families. Reject incorrect sizes, changed data, duplicates and missing replies. Each round sends 16 datagrams per size and family, after warm-up. The optional `--client` changes only this test. Go v5 can use the same generated SEC1 configuration.
+3. Lower the loopback MTU to 1500 after opening the QUIC socket. Verify that the handshake succeeds and PMTU discovery settles on a UDP payload of 1326–1472 bytes despite oversized probes.
+4. Launch a client with `-I` against a local, pinned HTTP/3 peer. Configure the TUN inside the namespace and exchange sequenced UDP echoes over both IP families. Reject incorrect sizes, changed data, duplicates and missing replies. Each round sends 16 datagrams per size and family, after warm-up. The optional `--client` changes only this test. Go v5 can use the same generated SEC1 configuration.
 
 For cross builds, `--prebuilt DIR` expects the Linux executables `bin` (Rust CLI), `lib` (library test binary) and `tunnel_mtu` (integration test binary) built together with all features. The script resolves them to absolute paths. The printed rate counts completed echoes per second. It includes the peer and generator and depends on the build profile. Compare like builds on a quiet host.
 
