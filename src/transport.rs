@@ -1,5 +1,5 @@
-//! One QUIC connection, driven by one task. All protocol users share the
-//! handshake, certificate pinning, UDP I/O and timer behavior.
+//! Shared transport settings and the QUIC driver. The HTTP/2 driver in
+//! `http2` uses the same pinned TLS identity over TCP.
 pub(crate) mod http2;
 mod pacing;
 use anyhow::{bail, ensure, Context, Result};

@@ -7,6 +7,7 @@ From a clean checkout, start with the locked dependency graph. The unit and CLI 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --no-default-features
 cargo test --locked --all-features
@@ -15,7 +16,17 @@ cargo +1.88.0 check --locked --all-features --all-targets
 
 The test suite covers SEC1 and PKCS#8 keys, atomic exports, interrupted enrollment, pin mismatch, strict hybrid key exchange, missing HTTP/3 DATAGRAM support, packet bounds, stream cancellation, proxy authentication, dual-stack selection, DNS and UDP associations. A local HTTP fixture checks request bodies and recovery after failed updates.
 
-Run `cargo test --locked account` to check consumer and managed responses, device lists, authenticated license changes, redirect rejection, error redaction, local persistence and CLI input handling. The fixture uses loopback and cannot confirm whether the live API will accept a request. Run `cargo test --locked h2_endpoint` for address selection and validation. The `export_converts` test checks that both configured HTTP/2 addresses survive export to `go.json`. These checks exercise configuration only. They open no HTTP/2 tunnel.
+Run `cargo test --locked account` to check consumer and managed responses, device lists, authenticated license changes, redirect rejection, error redaction, local persistence and CLI input handling. The fixture uses loopback and cannot confirm whether the live API will accept a request. Run `cargo test --locked h2_endpoint` for address selection and validation. The `export_converts` test checks that both configured HTTP/2 addresses survive export to `go.json`.
+
+## HTTP/2 loopback checks
+
+Run `cargo test --locked --all-features --test http2` for a pinned BoringSSL peer and `cargo test --locked --all-features http2_probe` for a complete isolated trace. The TUN-only profile also runs the core transport and CLI tests with `cargo test --locked --no-default-features --test http2`.
+
+- The peer requires classic CONNECT to `cloudflareaccess.com:443` with `cf-connect-proto: cf-connect-ip`, `pq-enabled: false` and an empty User-Agent. Each DATAGRAM capsule carries a type of zero, a QUIC variable-length size and the raw IP packet. The peer splits DATA frames and injects an unknown capsule. Run `cargo test --locked capsule` for length limits and byte-by-byte decoding.
+- The CLI test checks `doctor --http2 --json` and deliberately resets tunneled DNS during `doctor --probe --http2`. The probe must fail. A separate success test runs DNS and both HTTPS traces on virtual IP peers using an ephemeral trust root. The production probe uses the public root store.
+- Check the cold packet, idle reconnect, zero-window timeout, ICMP feedback, dual-stack bursts, proxy half-close, cancellation and GOAWAY cases. A fifth retiring session must cause immediate backpressure until a slot opens.
+
+For a live check with a provisioned account, run `usque-rs doctor --http2 --probe --json` with netstack. Expect `transport` to be `http2`, a verified pin, `connect_ip` set to `ok`, and both WARP flags true. HTTP/3 remains the default. Outer IPv4 uses `endpoint_h2_v4` or `162.159.198.2` in HTTP/2 mode. Add `-6` only with a configured `endpoint_h2_v6`. Loopback results alone cannot establish public endpoint availability.
 
 ## Resource pressure and transport behavior
 

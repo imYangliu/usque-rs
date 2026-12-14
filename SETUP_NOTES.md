@@ -31,6 +31,20 @@ cargo rustc --locked --release --bin usque-rs --target armv7-unknown-linux-musle
 4. Try a proxy on an unused loopback port before changing any router policy. For instance, `usque-rs -c config.json socks -b 127.0.0.1 -p 1081` works alongside a different listener on port 1080.
 5. Use `export -o go.json` for the reverse migration from a Rust PKCS#8 device. A successful export does not change the remote device. Keep the original file until you verify the replacement.
 
+## Selecting the outer transport
+
+HTTP/3 uses UDP by default. If the uplink only allows TCP, try HTTP/2 explicitly. Run the check with the same outer address family and port as the intended service.
+
+```sh
+usque-rs -c config.json doctor --http2 --json
+usque-rs -c config.json doctor --http2 --probe --json  # netstack
+usque-rs -c config.json nativetun --http2 --always-reconnect -n warp0
+```
+
+All builds include HTTP/2. The same flag works on all four proxy commands. The client connects to `endpoint_h2_v4` or its default `162.159.198.2`. For outer IPv6, `--http2 -6` requires `endpoint_h2_v6`. Use a bare IP address in either field. Set the TCP port with `-P` (default 443) and override SNI with `-s` only when required. Keep the selected TCP endpoint reachable via the original uplink.
+
+HTTP/2 requires ALPN `h2` and the enrollment SPKI. Both transports support `--require-pq`, keepalive and idle timeout. HTTP/2 sends PING after an idle period and counts a PONG as activity. Set `-k 0` to disable PING. TCP handles outer segmentation and congestion control. The flags `--max-udp-payload`, `--no-pmtud` and `--congestion-control` affect only HTTP/3. For HTTP/2 the inner MTU sets the outbound IP limit.
+
 ## Native TUN on Linux
 
 Check that `/dev/net/tun` exists and the process has the required network administration capability. Pick a free interface name. The following example uses outer IPv4 and only enables inner IPv6.
@@ -123,7 +137,7 @@ The IP proxies log one aggregate `netstack` line every 30 seconds by default and
 | `udp_send_timeout`, `udp_send_failed` | Datagrams that exceeded the one-second send budget or failed on every eligible candidate. A resolved group shares that budget. |
 | `device_queue_full` | Mandatory replies dropped when the virtual device's 64-packet transmit queue was full. Ordinary sends receive backpressure. This count covers the entire virtual interface. |
 
-These totals describe different stages. For example, a datagram can share a lookup and later be sent or dropped. The separate `tunnel` line reports per-session QUIC and inner IP statistics. Kernel socket drops, network loss and missing remote replies need independent end-to-end checks.
+These totals describe different stages. For example, a datagram can share a lookup and later be sent or dropped. The separate `tunnel` line reports per-session transport and inner IP statistics, with loss and PMTU details for QUIC. Kernel socket drops, network loss and missing remote replies need independent end-to-end checks.
 
 ## Troubleshooting
 
@@ -132,10 +146,11 @@ These totals describe different stages. For example, a datagram can share a look
 | Offline validation fails | Check the JSON file, device key encoding, PEM endpoint key and configured address families. |
 | Pin validation fails | Check whether the configuration belongs to the endpoint. Verify the enrollment before rotating any key. |
 | QUIC handshake times out | Check the selected outer family, UDP port, permitted egress and return route. |
+| HTTP/2 handshake fails | Check the TCP port, HTTP/2 endpoint address, SNI, pin and ALPN. A successful TCP dial alone does not verify CONNECT-IP. |
 | CONNECT-IP works but a proxy request fails | Verify the DNS mode and test a numeric target. Check authentication, UDP support and inner address families. |
 | File descriptor warning or listener retry | Check the process soft limit and actual open descriptors. Reduce `--max-connections` or allocate enough descriptors for clients, UDP sockets and the runtime. The estimate includes headroom and does not change the OS limit. |
 | L4 returns 503 during session rotation | Check for long-lived streams on draining sessions. New dials can resume after one drains. Existing streams stay on their original session. |
 | Large packets fail | Start at inner MTU 1280 and inspect the maximum inner datagram reported by `doctor`. Check ICMP delivery and the path MTU. |
 | `CONFIG.pending` exists | Preserve it and follow the [enrollment recovery steps](README.md#inspect-and-manage-a-device). |
 
-For a repeatable test with a local QUIC peer and no external account, follow [validation](docs/validation.md).
+For repeatable tests with local QUIC and HTTP/2 peers and no external account, follow [validation](docs/validation.md).

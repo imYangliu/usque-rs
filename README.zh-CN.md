@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个基于 Rust 实现的独立 Cloudflare WARP MASQUE 客户端。支持创建 Linux TUN 网卡、通过 HTTP/3 CONNECT 代理 TCP 流量，或运行内置用户态 IP 协议栈（支持 SOCKS5 UDP 与隧道内 DNS）。可直接读取 [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) 及早期 Rust 版本的设备配置文件。
+一个基于 Rust 实现的独立 Cloudflare WARP MASQUE 客户端。支持创建 Linux TUN 网卡、通过 HTTP/3 或 HTTP/2 CONNECT 代理 TCP 流量，或运行内置用户态 IP 协议栈（支持 SOCKS5 UDP 与隧道内 DNS）。可直接读取 [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) 及早期 Rust 版本的设备配置文件。
 
 ## 快速开始
 
@@ -43,7 +43,7 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 | 子命令 | 传输方式与用途 | 目标域名默认 DNS |
 | --- | --- | --- |
 | `nativetun` | 基于 CONNECT-IP 的 Linux TUN 网卡，支持路由 IPv4 与 IPv6 | 由操作系统管理 |
-| `l4-socks` | 多路复用 HTTP/3 流上的 SOCKS5 CONNECT，仅支持 TCP | 宿主机直连 Quad9 |
+| `l4-socks` | 多路复用 HTTP/3 或 HTTP/2 流上的 SOCKS5 CONNECT，仅支持 TCP | 宿主机直连 Quad9 |
 | `l4-http-proxy` | 同上 L4 传输上的明文 HTTP/1 与 HTTPS CONNECT 代理 | 宿主机直连 Quad9 |
 | `socks` | 基于 CONNECT-IP 的用户态 TCP 与 SOCKS5 UDP ASSOCIATE | 隧道内请求 Quad9 |
 | `http-proxy` | 基于用户态 IP 协议栈的明文 HTTP/1 与 HTTPS CONNECT 代理 | 隧道内请求 Quad9 |
@@ -57,7 +57,7 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 - 在 `socks` 和 `http-proxy` 模式下，`--tcp-buffers compact` 可将每条用户态 TCP 连接的收发缓冲区从 128/64 KiB 缩减为 32/16 KiB，每连接节省 144 KiB [缓冲区容量](SETUP_NOTES.md#userspace-tcp-memory)。大流量下载或高延迟链路建议保留默认的 `standard`，避免小窗口限制吞吐。
 - SOCKS5 UDP 关联的生命周期与对应的 TCP 控制连接绑定，且仅接受单一客户端地址与端口。`--udp-timeout 60s` 会在上游 socket 空闲超时后将其关闭，收到下一条数据报时自动重建；设为 0 可禁用超时。仅支持未分片且长度不超过内层 MTU 的 SOCKS 数据报。
 - 每个 UDP 关联最多同时执行 4 次 DNS 解析；发往同一域名和端口的数据报会合并共享进行中的解析并保持提交顺序。等待 DNS（含排队等待解析槽位）的数据报上限为 64 个。队列溢出与发送失败都会记录在[用户态计数器](SETUP_NOTES.md#userspace-counters)中。
-- L4 模式按需建立一条共享 HTTP/3 会话，每条 TCP 连接独占一条带界队列的流；仅当驱动正在等待队列空位时，消费者读出数据才会唤醒驱动。收到 `GOAWAY` 后，已有流继续优雅排空，新拨号会开启新会话。最多允许 4 条正在排空的旧会话与 1 条新会话共存；若全部 5 条均处于排空状态，新拨号会立即失败（返回 HTTP 503、SOCKS general failure 或 Rust 的 `WouldBlock`），待有槽位释放后自动恢复。会话中断会终止其上所有活跃 TCP 流，客户端绝不会重放应用层数据，也绝不会降级直连宿主机 TCP。
+- L4 模式按需建立共享的 HTTP/3 或 HTTP/2 会话。每条 TCP 连接独占一条流，独立控制流量。收到 `GOAWAY` 后，已有流继续优雅排空，新拨号会开启新会话。最多允许 4 条正在排空的旧会话与 1 条新会话共存；若全部 5 条均处于排空状态，新拨号会立即失败（返回 HTTP 503、SOCKS general failure 或 Rust 的 `WouldBlock`），待有槽位释放后自动恢复。会话中断会终止其上所有活跃 TCP 流，客户端绝不会重放应用层数据，也绝不会降级直连宿主机 TCP。
 
 ## 检查与管理设备
 
@@ -66,7 +66,7 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 | 子命令 | 作用 |
 | --- | --- |
 | `doctor --offline` | 离线校验本地私钥、SPKI Pin 格式、隧道地址、所选端点及传输参数，不发起网络请求。 |
-| `doctor` | 执行带 Pin 校验的 QUIC 与 CONNECT-IP 握手，输出协商的密钥交换组、握手耗时与可用内层 IP 载荷上限。 |
+| `doctor` | 校验 TLS 公钥并建立 CONNECT-IP 会话，输出传输协议、密钥交换组、握手耗时与可用内层 IP 载荷上限。 |
 | `doctor --probe` | 在此基础上，通过隧道内 `1.1.1.1` 解析 A / AAAA，校验 HTTPS 证书并验证双栈 WARP 出口。 |
 | `export -o go.json` | 导出 Go v5 兼容的 SEC1 格式设备配置，拒绝覆盖已存在文件。 |
 | `register` | 确认接受条款后注册新设备；覆盖已有配置文件前会提示确认。 |
@@ -96,15 +96,25 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 
 ## 传输控制参数
 
-- TLS 握手期间使用注册下发的 SPKI Pin 校验服务端身份，**没有关闭 Pin 校验的开关**。默认提供 `X25519MLKEM768` 混合后量子密钥交换并允许回退经典算法；加上 `--require-pq` 则外层 QUIC 仅允许混合后量子组。设备 ECDSA 密钥与隧道内应用自行协商的 TLS 彼此独立。
-- 外层 QUIC 默认走 IPv4，`-6` 切换为 IPv6 端点，`-P` 修改 UDP 端口，`-s` 修改 SNI。在 IP 隧道模式下，`-F` 禁用内层 IPv4，`-S` 禁用内层 IPv6，至少需保留一个内层地址族。
+默认通过 QUIC 使用 HTTP/3。给 `nativetun`、`socks`、`http-proxy`、`l4-socks`、`l4-http-proxy` 或 `doctor` 加上 `--http2`，即可通过 TLS/TCP 使用 HTTP/2。所有构建都内置这两种传输协议，包括 `--no-default-features`。各构建可用的命令见上表。
+
+```sh
+usque-rs doctor --http2 --json
+usque-rs doctor --probe --http2 --json  # 需要 netstack
+usque-rs l4-socks --http2
+```
+
+HTTP/2 读取 Go v5 的 `endpoint_h2_v4`，缺省时使用 `162.159.198.2`。使用 `-6` 时必须配置 `endpoint_h2_v6`。默认端口为 443。`--max-udp-payload`、`--no-pmtud` 和 `--congestion-control` 仅对 HTTP/3 生效。HTTP/2 下，`doctor` 报告 `transport=http2` 和 `udp_pmtu=null`，`max_ip_datagram` 取内层链路 MTU（1280 字节）。
+
+- TLS 握手期间使用注册下发的 SPKI Pin 校验服务端身份，**没有关闭 Pin 校验的开关**。默认提供 `X25519MLKEM768` 混合后量子密钥交换并允许回退经典算法；加上 `--require-pq` 则外层 TLS 仅允许混合后量子组。设备 ECDSA 密钥与隧道内应用自行协商的 TLS 彼此独立。
+- 外层连接默认走 IPv4，`-6` 切换为 IPv6 端点，`-P` 修改外层端口（HTTP/3 用 UDP，HTTP/2 用 TCP），`-s` 修改 SNI。在 IP 隧道模式下，`-F` 禁用内层 IPv4，`-S` 禁用内层 IPv6，至少需保留一个内层地址族。
 - 默认 QUIC 拥塞控制算法为 CUBIC。如需在特定链路上对比 BBR2，可在代理、`nativetun` 或 `doctor` 上加 `--congestion-control bbr2`。驱动在遵守 `quiche` 给出的未来发送时刻（pacing）的同时持续收包；Linux 上优先使用单调 `timerfd`，其他平台回退到 Tokio 定时器（极短间隔下可能略增延迟）。
 - 默认内层 MTU 为 1280。用户态 TCP 使用固定 MSS，仅开启 IPv4 时允许 576–1280，启用 IPv6 时须为 1280。Native TUN 支持更大的 MTU，并在超长时按规范回发 ICMP Packet Too Big；启用 IPv6 时路径必须支持至少 1280 字节内层载荷。
 - `--max-udp-payload` 默认将 PMTU 发现上限设为 1452。在 Linux 上，若内核上报了初始路由 MTU，探测上限还会自动限制在「路由 MTU 减去 IP/UDP 头」以内。`-i` 与 `--initial-packet-size` 作为该**上限**的兼容别名保留（注意 Go v5 中表示初始包大小）；设为 0 恢复默认值。`--no-pmtud` 则固定使用外层上限。具体可用内层载荷可通过 `doctor` 查看。
 - `-k 30s` 控制 keepalive 周期（设为 0 禁用），默认空闲超时 90 秒；时长参数支持纯秒数或带单位写法（如 `500ms`）。IP 隧道会在建连期间暂存首个触发数据包、以有界指数退避重连，并自动淘汰过期流量。`--always-reconnect` 启动即建连并在空闲时持续重连；`--stats-period 0` 关闭周期统计日志。
 - 可选的 `--on-connect` 和 `--on-disconnect` 可执行文件会在受限环境变量中接收[连接上下文](SETUP_NOTES.md#hooks)。TUN 与用户态 IP 模式按会话触发 Hook，L4 模式按选中的连接流触发。
 
-当前使用 HTTP/3 传输。客户端会读取并保留 Go v5 的 `endpoint_h2_v4` 和 `endpoint_h2_v6`，保存时省略空值。HTTP/2 端点解析函数默认使用 IPv4 地址 `162.159.198.2`，IPv6 地址须显式配置。HTTP/2 传输、端口转发和 Windows 原生 TUN 尚未实现。行为验证与性能基准方法请参见 [docs/validation.md](docs/validation.md)。
+端口转发和 Windows 原生 TUN 尚未实现。行为验证与性能基准方法请参见 [docs/validation.md](docs/validation.md)。
 
 ## 项目状态
 

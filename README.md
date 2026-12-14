@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An independent Rust client for Cloudflare WARP over MASQUE. It can create a Linux TUN interface, proxy TCP over HTTP/3 CONNECT, or run a userspace IP stack with SOCKS5 UDP and tunneled DNS. It reads device configurations from [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) and earlier Rust builds.
+An independent Rust client for Cloudflare WARP over MASQUE. It can create a Linux TUN interface, proxy TCP over HTTP/3 or HTTP/2 CONNECT, or run a userspace IP stack with SOCKS5 UDP and tunneled DNS. It reads device configurations from [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) and earlier Rust builds.
 
 ## Quick start
 
@@ -43,7 +43,7 @@ For a gateway with pre-provisioned credentials, `--no-default-features --feature
 | Command | Transport and use | Default DNS for target names |
 | --- | --- | --- |
 | `nativetun` | Linux TUN over CONNECT-IP for routed IPv4 and IPv6 | Managed by your OS |
-| `l4-socks` | SOCKS5 CONNECT over multiplexed HTTP/3 streams, TCP only | Quad9 from the host |
+| `l4-socks` | SOCKS5 CONNECT over multiplexed HTTP/3 or HTTP/2 streams, TCP only | Quad9 from the host |
 | `l4-http-proxy` | Plain HTTP/1 and HTTPS CONNECT over the same L4 transport | Quad9 from the host |
 | `socks` | Userspace TCP and SOCKS5 UDP ASSOCIATE over CONNECT-IP | Quad9 inside the tunnel |
 | `http-proxy` | Plain HTTP/1 and HTTPS CONNECT over the userspace IP stack | Quad9 inside the tunnel |
@@ -57,7 +57,7 @@ Choose `socks` when an application needs UDP or tunnel-side DNS. Choose `l4-sock
 - In `socks` and `http-proxy`, `--tcp-buffers compact` reduces the receive and send buffers per TCP socket from 128/64 KiB to 32/16 KiB. This saves 144 KiB of [buffer capacity](SETUP_NOTES.md#userspace-tcp-memory). Keep the default `standard` for large transfers or high-latency paths where smaller windows can limit throughput.
 - A SOCKS5 UDP association lives as long as its TCP control connection and accepts one client address and port. `--udp-timeout 60s` retires an idle upstream socket. The next datagram opens another one. Zero disables expiry. Only unfragmented SOCKS datagrams that fit the inner MTU are supported.
 - Up to four DNS lookups can run at once per association. Packets for the same name and port share an in-flight lookup and keep their submission order. At most 64 packets can await DNS, including those waiting for a resolver slot. Overflow and failed sends appear in the [userspace counters](SETUP_NOTES.md#userspace-counters).
-- L4 opens a shared HTTP/3 session on demand. Each TCP connection gets a separate stream with bounded queues. Reading a chunk wakes the driver only if it was waiting for queue space. A GOAWAY drains accepted streams while new dials open a new session. Four draining sessions can coexist with a new one. If all five are draining, a new dial fails immediately with HTTP 503, SOCKS general failure or Rust's `WouldBlock`. Dials can resume when a slot becomes free. Losing a session ends its active TCP streams. The client never replays application data or retries targets through a direct host TCP socket.
+- L4 opens a shared HTTP/3 or HTTP/2 session on demand. Each TCP connection gets its own flow-controlled stream. A GOAWAY drains accepted streams while new dials open a new session. Four draining sessions can coexist with a new one. If all five are draining, a new dial fails immediately with HTTP 503, SOCKS general failure or Rust's `WouldBlock`. Dials can resume when a slot becomes free. Losing a session ends its active TCP streams. The client never replays application data or retries targets through a direct host TCP socket.
 
 ## Inspect and manage a device
 
@@ -66,7 +66,7 @@ Choose `socks` when an application needs UDP or tunnel-side DNS. Choose `l4-sock
 | Command | Effect |
 | --- | --- |
 | `doctor --offline` | Validate local key, pin format, tunnel addresses, chosen endpoint and transport settings. No network access. |
-| `doctor` | Perform pinned QUIC and CONNECT-IP, reporting the negotiated group, handshake duration and IP datagram budget. |
+| `doctor` | Verify the TLS pin and open CONNECT-IP, reporting the transport, the negotiated group, handshake duration and IP datagram budget. |
 | `doctor --probe` | Additionally resolve A and AAAA via 1.1.1.1 in the tunnel, validate HTTPS certificates and confirm WARP on both IP families. |
 | `export -o go.json` | Write a new Go-compatible SEC1 device configuration. Refuses to replace an existing file. |
 | `register` | Create a device after explicit terms acceptance. Prompts before replacing an existing configuration. |
@@ -96,15 +96,25 @@ Supply exactly one key source. Prefer a file containing one non-empty line of up
 
 ## Transport controls
 
-- The enrollment SPKI authenticates the server during TLS. There is no switch to disable pin verification. The default key exchange offers X25519MLKEM768 with classical fallback. `--require-pq` permits only the hybrid group on the outer QUIC connection. The ECDSA device key and the TLS negotiated by applications are independent.
-- The outer path uses IPv4 by default. `-6` chooses an IPv6 endpoint. `-P` changes its UDP port and `-s` changes SNI. In IP tunnel modes, `-F` disables inner IPv4 and `-S` disables inner IPv6. At least one inner family is required.
+HTTP/3 over QUIC is the default. Add `--http2` to `nativetun`, `socks`, `http-proxy`, `l4-socks`, `l4-http-proxy` or `doctor` to use HTTP/2 over TLS/TCP. Both transports are built into every profile, including `--no-default-features`. Command availability still follows the build table above.
+
+```sh
+usque-rs doctor --http2 --json
+usque-rs doctor --probe --http2 --json  # requires netstack
+usque-rs l4-socks --http2
+```
+
+HTTP/2 uses Go v5's `endpoint_h2_v4` (default `162.159.198.2`). With `-6`, set `endpoint_h2_v6` explicitly. The port defaults to 443. Only HTTP/3 uses `--max-udp-payload`, `--no-pmtud` and `--congestion-control`. For HTTP/2, `doctor` reports `transport=http2`, `udp_pmtu=null` and the inner link MTU (1280) as `max_ip_datagram`.
+
+- The enrollment SPKI authenticates the server during TLS. There is no switch to disable pin verification. The default key exchange offers X25519MLKEM768 with classical fallback. `--require-pq` permits only the hybrid group on the outer TLS connection. The ECDSA device key and the TLS negotiated by applications are independent.
+- The outer path uses IPv4 by default. `-6` chooses an IPv6 endpoint. `-P` changes the outer port (UDP for HTTP/3, TCP for HTTP/2) and `-s` changes SNI. In IP tunnel modes, `-F` disables inner IPv4 and `-S` disables inner IPv6. At least one inner family is required.
 - The default QUIC controller is CUBIC. To compare BBR2 on a particular path, use `--congestion-control bbr2` on a proxy, `nativetun` or `doctor`. The driver honors future release times from quiche while continuing to receive traffic. Linux uses a monotonic timer when available. Other platforms use the Tokio timer, which can add delay for short intervals.
 - The default inner MTU is 1280. Userspace TCP has a fixed MSS and accepts 576–1280 for IPv4-only operation or 1280 with IPv6. Native TUN supports larger settings and reports oversized packets with ICMP where applicable. The path must support at least 1280 inner bytes for IPv6.
 - `--max-udp-payload` caps PMTU discovery at 1452 by default. On Linux, discovery also limits probes to the initial route MTU minus IP and UDP headers when the kernel reports that MTU. `-i` and `--initial-packet-size` are compatibility aliases for this **cap**. Go v5 uses an initial size. Zero here restores the default. `--no-pmtud` uses a fixed outer limit. Check `doctor` for the resulting inner budget.
 - `-k 30s` controls keepalive, zero disables it. The default idle timeout is 90 seconds. Durations accept integer seconds or units such as `500ms`. IP tunnels preserve the first packet during connection setup, retry with bounded backoff and expire stale traffic. `--always-reconnect` starts immediately and retries while idle. `--stats-period 0` disables periodic counters.
 - Optional `--on-connect` and `--on-disconnect` executables receive [connection context](SETUP_NOTES.md#hooks) in a restricted environment. TUN and userspace IP modes run hooks per session. L4 runs hooks per selected stream.
 
-This branch uses HTTP/3. It reads and preserves Go v5's `endpoint_h2_v4` and `endpoint_h2_v6`, omitting empty values on save. The HTTP/2 endpoint helper defaults IPv4 to `162.159.198.2` and requires an explicit IPv6 address. HTTP/2 transport, port forwarding and Windows native TUN remain unimplemented. For behavior and performance checks see [validation](docs/validation.md).
+Port forwarding and Windows native TUN remain unimplemented. For behavior and performance checks see [validation](docs/validation.md).
 
 ## Project status
 

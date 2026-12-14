@@ -3,7 +3,7 @@ name = "usque-rs"
 version = "0.3.0"
 rust-version = "1.88"
 edition = "2021"
-description = "Rust MASQUE client for Cloudflare WARP with CONNECT-IP and HTTP/3 proxies (unofficial)"
+description = "Rust MASQUE client for Cloudflare WARP with CONNECT-IP and HTTP/3 or HTTP/2 proxies (unofficial)"
 license = "MIT"
 
 [[bin]]

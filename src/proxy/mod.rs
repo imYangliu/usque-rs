@@ -1,4 +1,4 @@
-//! SOCKS5 and HTTP/1 listeners for direct HTTP/3 streams and userspace IP.
+//! SOCKS5 and HTTP/1 listeners for direct HTTP/3 or HTTP/2 streams and userspace IP.
 mod accept;
 mod backend;
 pub use backend::Backend;
