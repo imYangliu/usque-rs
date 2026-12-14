@@ -224,7 +224,7 @@ pub(super) async fn run_ip_proxy(
         }
     };
     let result = tokio::select! {
-        result=tunnel::maintain(&mut dev,&tls,&opts,&policy,shutdown())=>result,
+        result=tunnel::maintain_userspace(&mut dev,&tls,&opts,&policy,shutdown())=>result,
         result=proxy::serve(listener,stack.clone(),settings,std::future::pending())=>result,
         ()=counters=>unreachable!(),
     };

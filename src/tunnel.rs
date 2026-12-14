@@ -2,15 +2,13 @@
 //! cannot leave a reader, a stats task or an extra network connection behind.
 use std::{
     io,
-    pin::Pin,
-    task::Poll,
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use quiche::h3::{self, Header};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
@@ -20,6 +18,9 @@ use crate::{
     tls::TlsMaterial,
     transport::{status, Options, Session},
 };
+
+mod device;
+use device::{read_first, read_ready, Device, Native};
 
 #[cfg(all(test, target_os = "linux"))]
 mod offline;
@@ -54,7 +55,6 @@ struct Stats {
 /// after it has been accepted by QUIC (it may have been delivered).
 struct PendingPacket {
     frame: Datagram,
-    len: usize,
     since: Instant,
 }
 
@@ -115,42 +115,6 @@ impl IpLink {
             _ => false,
         }
     }
-}
-
-async fn read_first(
-    dev: &mut (impl AsyncRead + Unpin),
-    mtu: usize,
-) -> Result<Option<PendingPacket>> {
-    let mut frame = Datagram::for_tun(mtu);
-    let len = dev.read(frame.payload_mut()).await.map_err(DeviceError)?;
-    if len == 0 {
-        return Err(DeviceError(io::ErrorKind::UnexpectedEof.into()).into());
-    }
-    Ok(Some(PendingPacket {
-        frame,
-        len,
-        since: Instant::now(),
-    }))
-}
-
-// Poll exactly once. In particular, never wait for a second IP packet to
-// fill a QUIC packet. A busy TUN also yields to UDP after a bounded burst.
-async fn read_ready(
-    dev: &mut (impl AsyncRead + Unpin),
-    frame: &mut Datagram,
-) -> Result<Option<usize>> {
-    std::future::poll_fn(|cx| {
-        let mut buf = ReadBuf::new(frame.payload_mut());
-        Poll::Ready(match Pin::new(&mut *dev).poll_read(cx, &mut buf) {
-            Poll::Pending => Ok(None),
-            Poll::Ready(Err(e)) => Err(DeviceError(e).into()),
-            Poll::Ready(Ok(())) if buf.filled().is_empty() => {
-                Err(DeviceError(io::ErrorKind::UnexpectedEof.into()).into())
-            }
-            Poll::Ready(Ok(())) => Ok(Some(buf.filled().len())),
-        })
-    })
-    .await
 }
 
 async fn write_packet(dev: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> Result<()> {
@@ -294,12 +258,13 @@ impl Tunnel {
         mut packet: PendingPacket,
         cap: usize,
     ) -> Result<()> {
-        let payload = &mut packet.frame.payload_mut()[..packet.len];
+        let payload = packet.frame.payload_mut();
+        let len = payload.len();
         if self.link.disabled(payload) {
             self.stats.filtered += 1;
             return Ok(());
         }
-        if packet.len > cap {
+        if len > cap {
             if packet::validate_incoming(payload).is_err() {
                 self.stats.invalid += 1;
                 return Ok(());
@@ -314,11 +279,11 @@ impl Tunnel {
             self.stats.invalid += 1;
             return Ok(());
         }
-        packet.frame.finish(&self.prefix, packet.len);
+        packet.frame.finish(&self.prefix, len);
         match self.session.wire.conn.dgram_send_buf(packet.frame) {
             Ok(()) => {
                 self.stats.tx += 1;
-                self.stats.tx_bytes += packet.len as u64;
+                self.stats.tx_bytes += len as u64;
             }
             Err(quiche::Error::Done) => self.stats.congested += 1,
             Err(e) => return Err(e.into()),
@@ -360,7 +325,7 @@ impl Tunnel {
 
     async fn forward(
         &mut self,
-        dev: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        dev: &mut impl Device,
         pending: &mut Option<PendingPacket>,
         stats_period: Duration,
     ) -> Result<()> {
@@ -372,7 +337,6 @@ impl Tunnel {
         });
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.reset();
-        let mut next = Datagram::for_tun(mtu);
         loop {
             self.control()?;
             let cap = self.ip_limit()?.min(mtu);
@@ -385,32 +349,26 @@ impl Tunnel {
             if let Some(frame) = pending.take() {
                 const BURST: usize = 16;
                 let since = frame.since;
-                self.submit(dev, frame, cap).await?;
+                self.submit(dev.writer(), frame, cap).await?;
                 for _ in 1..BURST {
                     if self.session.wire.conn.is_dgram_send_queue_full() {
                         break;
                     }
-                    let Some(len) = read_ready(dev, &mut next).await? else {
+                    let Some(frame) = read_ready(dev).await? else {
                         break;
                     };
-                    let frame = std::mem::replace(&mut next, Datagram::for_tun(mtu));
-                    self.submit(dev, PendingPacket { frame, len, since }, cap)
+                    self.submit(dev.writer(), PendingPacket { frame, since }, cap)
                         .await?;
                 }
             }
             // Flush before waiting: the very first DNS query may be the
             // only packet this application ever submits.
             self.session.wire.flush().await?;
-            self.drain(dev).await?;
+            self.drain(dev.writer()).await?;
             let can_read = !self.session.wire.conn.is_dgram_send_queue_full();
             tokio::select! {
                 r=self.session.wire.wait()=>r?,
-                r=dev.read(next.payload_mut()),if can_read=>{
-                    let len=r.map_err(DeviceError)?;
-                    if len==0{return Err(DeviceError(io::ErrorKind::UnexpectedEof.into()).into());}
-                    *pending=Some(PendingPacket{frame:next,len,since:Instant::now()});
-                    next=Datagram::for_tun(mtu);
-                }
+                packet = read_first(dev), if can_read => *pending = Some(packet?),
                 _=tick.tick(),if !stats_period.is_zero()=>self.report(),
             }
         }
@@ -451,6 +409,35 @@ pub async fn maintain(
     cfg: &TunnelOptions,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
+    maintain_device(
+        &mut Native::new(dev, cfg.link.mtu),
+        tls,
+        opts,
+        cfg,
+        shutdown,
+    )
+    .await
+}
+
+/// Forward packets directly from the virtual IP stack's transmit queue.
+#[cfg(feature = "netstack")]
+pub async fn maintain_userspace(
+    dev: &mut crate::netstack::VirtualTun,
+    tls: &TlsMaterial,
+    opts: &Options,
+    cfg: &TunnelOptions,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    maintain_device(dev, tls, opts, cfg, shutdown).await
+}
+
+async fn maintain_device(
+    dev: &mut impl Device,
+    tls: &TlsMaterial,
+    opts: &Options,
+    cfg: &TunnelOptions,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     opts.validate()?;
     tokio::pin!(shutdown);
     let mut pending: Option<PendingPacket> = None;
@@ -468,12 +455,12 @@ pub async fn maintain(
             log::info!("waiting for TUN traffic");
             pending = tokio::select! {
                 ()=&mut shutdown=>return Ok(()),
-                packet=read_first(dev,cfg.link.mtu)=>packet?,
+                packet = read_first(dev) => Some(packet?),
             };
         }
         if pending
-            .as_mut()
-            .is_some_and(|p| cfg.link.disabled(&p.frame.payload_mut()[..p.len]))
+            .as_ref()
+            .is_some_and(|p| cfg.link.disabled(p.frame.as_ref()))
         {
             pending = None;
             continue;
@@ -549,7 +536,8 @@ mod tests {
         pkt[4..6].copy_from_slice(&1240u16.to_be_bytes());
         pkt[7] = 64;
         client.write_all(&pkt).await?;
-        let mut first = read_first(&mut device, 1280).await?;
+        let mut device = Native::new(&mut device, 1280);
+        let mut first = Some(read_first(&mut device).await?);
         let mut reply = vec![0; 1280];
         tokio::select! {
             r=tun.forward(&mut device,&mut first,Duration::ZERO)=>panic!("early disconnect {r:?}"),
@@ -652,7 +640,8 @@ async fn ready_small_packets_share_quic_packets_without_waiting_for_another_read
     let mut tun = Tunnel::connect(&peer.tls, &peer.options, IpLink::default()).await?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut dev = Burst { next: 0, tx };
-    let mut first = read_first(&mut dev, 1280).await?;
+    let mut dev = Native::new(&mut dev, 1280);
+    let mut first = Some(read_first(&mut dev).await?);
     let before = tun.session.wire.conn.stats().sent;
     tokio::select! {
         r=tun.forward(&mut dev,&mut first,Duration::ZERO)=>panic!("early disconnect {r:?}"),

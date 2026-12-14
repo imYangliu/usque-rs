@@ -50,12 +50,19 @@ impl Datagram {
     }
 
     pub fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.data[HEADROOM..]
+        &mut self.data[HEADROOM..self.end]
+    }
+
+    /// Commit only the bytes written by the device. Never forward spare
+    /// capacity or a previous packet's tail when reusing a pooled buffer.
+    pub fn set_payload_len(&mut self, len: usize) {
+        debug_assert!(len <= self.end - HEADROOM);
+        self.end = HEADROOM + len;
     }
 
     pub fn finish(&mut self, prefix: &Prefix, size: usize) {
         self.start = HEADROOM - prefix.len;
-        self.end = HEADROOM + size;
+        self.set_payload_len(size);
         self.data[self.start..HEADROOM].copy_from_slice(&prefix.bytes[..prefix.len]);
     }
 }
