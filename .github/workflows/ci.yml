@@ -68,3 +68,83 @@ jobs:
       - name: Test real TUN and dual-stack QUIC echo in isolated namespaces
         if: matrix.name == 'Full'
         run: python3 scripts/check_linux.py
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure native build tools
+        run: |
+          for tool in cmake ninja nasm; do
+            command -v "$tool" || brew install "$tool"
+          done
+          echo "LIBCLANG_PATH=$(dirname "$(xcrun --find clang)")/../lib" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Lint, check TUN only and test
+        run: |
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo check --locked --no-default-features
+          cargo test --locked --all-features
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure BoringSSL and bindgen dependencies
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($tool in 'cmake', 'ninja', 'perl', 'nasm') {
+            if (!(Get-Command $tool -ErrorAction SilentlyContinue)) {
+              choco install $tool -y --no-progress
+            }
+          }
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) {
+            choco install llvm -y --no-progress
+          }
+          if (!(Test-Path "$llvm\libclang.dll")) { throw "Missing libclang.dll in $llvm" }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          # Chocolatey installers may update the registry but not this shell.
+          $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $env:Path += ";$machine;$user;$env:ProgramFiles\NASM;$env:LOCALAPPDATA\bin\NASM"
+          foreach ($tool in 'cmake', 'ninja', 'perl', 'nasm') {
+            Split-Path -Parent (Get-Command "$tool.exe" -ErrorAction Stop).Source >> $env:GITHUB_PATH
+          }
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Lint, check TUN only and test with MSVC
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe, cmake.exe, ninja.exe, perl.exe, nasm.exe
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo check --locked --no-default-features
+          cargo test --locked --all-features
