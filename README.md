@@ -1,43 +1,89 @@
 # usque-rs
 
-A tiny Rust rewrite of my previous [usque](https://github.com/Diniboy1123/usque) project. The goal is simple: a decently fast, native tunnel using Cloudflare WARP and its MASQUE-based protocol.
+An independent Rust client for Cloudflare WARP over MASQUE. It can create a Linux TUN interface, proxy TCP over HTTP/3 CONNECT, or run a userspace IP stack with SOCKS5 UDP and tunneled DNS. It reads device configurations from [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) and earlier Rust builds.
 
-This is just the `nativetun` implementation from the [Go version](https://github.com/Diniboy1123/usque/blob/main/README.md#native-tunnel-mode-for-advanced-users-linux-and-windows-only) and it's **Linux-only**. If you need proxy support or other platforms, this isn't for you. Check the docs over there to understand the project better.
+## Quick start
 
-Just like the Go based usque project, this tool also won't try to mess with your routes, you gotta set them up yourself. IP(v4 and v6) address and MTU is configured for you.
+Use an existing private device configuration if you have one. The commands below build all modes, validate the file without network access, then perform a live end-to-end test. No TUN device or elevated privileges are needed for these checks.
 
-Read [SETUP_NOTES.md](SETUP_NOTES.md) for my use-case.
+```sh
+cargo build --locked --release --all-features
+bin=./target/release/usque-rs
+"$bin" -c config.json doctor --offline --json
+"$bin" -c config.json doctor --probe --require-pq --json
+"$bin" -c config.json socks -b 127.0.0.1 -p 1080
+```
 
-## Why the rewrite?
+In a second terminal, send a request through SOCKS5 with proxy-side name resolution.
 
-I wrote the Go version as a PoC research client back when I was mostly focused on proxies. Since then, I’ve moved countries and my local ISP doesn't provide native IPv6. I wanted to use WARP to fill that gap, but there isn't an official client for my platform yet.
+```sh
+curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
+```
 
-Since my router is a literal **hot potato**, I wanted to get this working with zero copies. This project is basically just speedy glue that takes packets from the kernel, translates them to CONNECT-IP, and vice-versa.
+Look for `warp=on` or `warp=plus`. The trace also contains your public IP address. Redact it before sharing. To try the HTTP proxy, run `http-proxy` and use `--proxy http://127.0.0.1:8000` in curl.
 
-## How it differs from the Go version
+## Choose a build
 
-**usque (Go):**
-- Reconnects if it loses the connection.
-- Uses a hardcoded initial packet size.
+Build from the repository root with Rust 1.88 or newer, CMake 3.22 or newer, a C++17 compiler, Perl, Clang and libclang. See [setup notes](SETUP_NOTES.md) for build dependencies, Linux routing, OpenWrt and isolated testing.
 
-**usque-rs (Rust):**
-- Reconnects on-demand.
-- Tries to grow the packet size on the fly using protocol-supported PMTU discovery :tm:.
+| Cargo flags after `cargo build --locked --release` | Commands included |
+| --- | --- |
+| `--no-default-features` | `nativetun` on Linux, `doctor`, `export`, `version` |
+| Default | Above plus `register`, `enroll`, `l4-socks`, `l4-http-proxy` |
+| `--features netstack` or `--all-features` | Above plus `socks`, `http-proxy` and `doctor --probe` |
 
-## Is it PQC ready?
+For a gateway with pre-provisioned credentials, `--no-default-features --features netstack` includes all proxy modes without registration. The IP proxies and L4 proxies work without kernel TUN support. Use `usque-rs <command> --help` to inspect the selected build.
 
-**No.** It's not a priority right now. Lattice-based math usually eats more RAM and comes with much larger key sizes—two things I really don't want running on a resource-constrained router.
+## Choose a data path
 
-## Performance
+| Command | Transport and use | Default DNS for target names |
+| --- | --- | --- |
+| `nativetun` | Linux TUN over CONNECT-IP for routed IPv4 and IPv6 | Managed by your OS |
+| `l4-socks` | SOCKS5 CONNECT over multiplexed HTTP/3 streams, TCP only | Quad9 from the host |
+| `l4-http-proxy` | Plain HTTP/1 and HTTPS CONNECT over the same L4 transport | Quad9 from the host |
+| `socks` | Userspace TCP and SOCKS5 UDP ASSOCIATE over CONNECT-IP | Quad9 inside the tunnel |
+| `http-proxy` | Plain HTTP/1 and HTTPS CONNECT over the userspace IP stack | Quad9 inside the tunnel |
 
-Still needs to be measured properly, but it is able to max out my 150 Mbit/s residential downstream and 30 Mbit/s upstream network on a `Cudy WR3000P v1` with some Mediatek 1.3 GHz Dual-Core Cortex-A53 CPU with a load avg of 0.4 during the speedtest. That is good enough for my goals. And memory usage was optimized for as less copies as possible.
+Choose `socks` when an application needs UDP or tunnel-side DNS. Choose `l4-socks` for TCP-only traffic when local DNS is acceptable. All proxy modes bind loopback by default. SOCKS uses port 1080 and HTTP uses 8000. A bind outside loopback requires a username and password. Proxy authentication travels over the local client connection in cleartext, so keep that connection on a trusted network.
 
-## Disclaimer
+- Set `-b` and `-p` to change the listener. Use `-u NAME --password-file FILE` to keep the password out of the process list. The file must contain one line. Protect it like a device configuration.
+- Set `-d IP` repeatedly to select DNS servers. The userspace modes send these queries through the tunnel unless you add `-l`. Use `-l --system-dns` for the system resolver. In L4 modes `--system-dns` suffices and `--local-dns=false` restricts clients to numeric addresses.
+- Set `-t 2s` for the DNS deadline, `--connect-timeout 15s` for connection setup and `--max-connections 256` for the listener limit. Each target gets at most four distinct addresses and two simultaneous attempts. If the first address stalls, the next connection attempt starts after 250 ms.
+- A SOCKS5 UDP association lives as long as its TCP control connection and accepts one client address and port. `--udp-timeout 60s` retires an idle upstream socket. The next datagram opens another one. Zero disables expiry. Only unfragmented SOCKS datagrams that fit the inner MTU are supported.
+- L4 opens a shared HTTP/3 session on demand. Each TCP connection gets a separate stream with bounded queues. A GOAWAY drains accepted streams while new dials open a new session. Losing a session ends its active TCP streams. The client never replays application data or retries targets through a direct host TCP socket.
 
-Please do NOT use this tool for abuse. At the end of the day you hurt Cloudflare, which is probably unfair as you get this stuff even for free, secondly you will most likely get this tool sanctioned and ruin the fun for everyone.
+## Inspect and manage a device
 
-The tool mimics certain properties of the official clients, those are mostly done for stability and compatibility reasons. I never intended to make this tool indistinguishable from the official clients. That means if they want to detect this tool, they can. I am not responsible for any consequences that may arise from using this tool. That is absolutely your own responsibility. I am not responsible for any damage that may occur to your system or your network. This tool is provided as is without any guarantees. Use at your own risk.
+`-c PATH` defaults to `config.json` and works on either side of the command name. Credentials, exported files and recovery files are private. Store them outside source control. On Unix, new files use mode 0600 and are atomically installed in the destination directory.
 
-While the tool was made with security considerations in mind, I am not a security expert nor an IT professional. I am just a hobbyist and this is just a hobby project. Again, use at your own risk. However security reports are welcome. Feel free to open an issue with your contact details and I will get back to you, so you can share your findings **IN PRIVATE**. Once there was enough time to fix the issue, I will credit you in the release notes and the findings can be made public. I appreciate any help in making this tool more secure.
+| Command | Effect |
+| --- | --- |
+| `doctor --offline` | Validate local key, pin format, tunnel addresses, chosen endpoint and transport settings. No network access. |
+| `doctor` | Perform pinned QUIC and CONNECT-IP, reporting the negotiated group, handshake duration and IP datagram budget. |
+| `doctor --probe` | Additionally resolve A and AAAA via 1.1.1.1 in the tunnel, validate HTTPS certificates and confirm WARP on both IP families. |
+| `export -o go.json` | Write a new Go-compatible SEC1 device configuration. Refuses to replace an existing file. |
+| `register` | Create a device after explicit terms acceptance. Prompts before replacing an existing configuration. |
+| `enroll` | Refresh the existing enrollment with its current device key. |
+| `enroll --regen-key` | Generate and enroll a replacement key. This can disconnect other copies of this device. |
+| `enroll --resume` | Retry a pending enrollment using the saved identity. No new registration or key rotation. |
 
-**This tool is not affiliated with Cloudflare in any way. The tool was neither endorsed nor reviewed by Cloudflare. It is an independent research project. Cloudflare Warp, Warp+, 1.1.1.1™, Cloudflare Access™, Cloudflare Gateway™ and Cloudflare One™ [are all registered trademarks/wordmarks](https://www.cloudflare.com/trademark/) of Cloudflare, Inc. If you are a Cloudflare employee and you think this project is in any way harmful, please open an issue and I will do my best to contact you and resolve the issue.**
+Diagnostics accept `--json`, emit a single result on stdout and exit nonzero on failure. Logs go to stderr. Offline success only validates the local file. A live handshake verifies the enrollment pin. Only the optional probe tests the data path.
+
+Registration requires agreement to [Cloudflare's terms](https://www.cloudflare.com/application/terms/). Use `--accept-tos` only if you already accept them. For an access assertion, prefer `--jwt-file FILE`. `register` and `enroll --regen-key` default to `--key-type secp256r1`. P-384 is available as `secp384r1` for compatible clients. Input keys may be unencrypted SEC1 or PKCS#8 DER encoded as base64. Unknown Go fields, including optional HTTP/2 endpoints, survive a refresh.
+
+Before changing a remote key, the client saves `CONFIG.pending` next to the configuration. If a PATCH fails or saving the result fails, keep both files. Retry with the same `-c CONFIG` and `enroll --resume`, repeating `-n NAME` if necessary. When registration was interrupted before the service supplied an ID and token, the pending file alone cannot recover that account. Inspect it privately before deciding whether to move it aside.
+
+## Transport controls
+
+- The enrollment SPKI authenticates the server during TLS. There is no switch to disable pin verification. The default key exchange offers X25519MLKEM768 with classical fallback. `--require-pq` permits only the hybrid group on the outer QUIC connection. The ECDSA device key and the TLS negotiated by applications are independent.
+- The outer path uses IPv4 by default. `-6` chooses an IPv6 endpoint. `-P` changes its UDP port and `-s` changes SNI. In IP tunnel modes, `-F` disables inner IPv4 and `-S` disables inner IPv6. At least one inner family is required.
+- The default inner MTU is 1280. Userspace TCP has a fixed MSS and accepts 576–1280 for IPv4-only operation or 1280 with IPv6. Native TUN supports larger settings and reports oversized packets with ICMP where applicable. The path must support at least 1280 inner bytes for IPv6.
+- `--max-udp-payload` caps PMTU discovery at 1452 by default. `-i` and `--initial-packet-size` are compatibility aliases for this **cap**. Go v5 uses an initial size. Zero here restores the default. `--no-pmtud` uses a fixed outer limit. Check `doctor` for the resulting inner budget.
+- `-k 30s` controls keepalive, zero disables it. The default idle timeout is 90 seconds. Durations accept integer seconds or units such as `500ms`. IP tunnels preserve the first packet during connection setup, retry with bounded backoff and expire stale traffic. `--always-reconnect` starts immediately and retries while idle. `--stats-period 0` disables periodic counters.
+- Optional `--on-connect` and `--on-disconnect` executables receive [connection context](SETUP_NOTES.md#hooks) in a restricted environment. TUN and userspace IP modes run hooks per session. L4 runs hooks per selected stream.
+
+This branch targets HTTP/3. Go's HTTP/2 transport, account management, port forwarding and Windows native TUN remain outside this implementation. For behavior and performance checks see [validation](docs/validation.md).
+
+## Project status
+
+This fork continues [Diniboy1123’s Rust port](https://github.com/Diniboy1123/usque-rs) of [usque](https://github.com/Diniboy1123/usque). It has no affiliation with or endorsement by Cloudflare. Service behavior can change. Use the service responsibly and follow its terms. The software is provided under the [MIT license](LICENSE.md), without warranty. Report security issues privately and keep credentials, traces and subscription details out of public reports.

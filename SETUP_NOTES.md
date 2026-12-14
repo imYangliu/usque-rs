@@ -1,43 +1,110 @@
-## How did I set it up using OpenWRT for IPv6 routing?
+# Setup and operations
 
-I wanted to set up WARP as the default IPv6 exit for my home internet since my ISP doesn't provide one. And I keep IPv4 untouched. This docs below explains the steps I did to get it up and running.
+The proxy commands and `doctor` run without root. Only native TUN and the isolated kernel tests require Linux TUN support. Keep the device file private. Use a separate client directory for experiments.
 
-**Note**: This is on a vanilla OpenWRT installation, your mileage may vary.
+## Build
 
-**I DO NOT TAKE ANY RESPONSIBILITY FOR BRICKED ROUTERS, BROKEN DEVICES AND WHATSOEVER**. Use common sense.
+On Debian or Ubuntu, install a Rust toolchain with Cargo, then install the native build dependencies. The minimum CMake version is 3.22. Clang supplies the headers and libclang used by bindgen.
 
-0. `opkg update && install kmod-tun` - this is important, make sure that `lsmod | grep tun` shows the loaded kernel module after!
-1. Created the work dir: `mkdir /root/usque`
-2. Moved the extracted binary: `cat ./usque-rs | ssh root@192.168.1.1 "cat > /root/usque/usque-rs && chmod +x /root/usque/usque-rs"`
-3. Ran the login: `cd /root/usque && ./usque-rs login`, accepted EULA
-4. Ran `vi /etc/init.d/usque-rs`:
+```sh
+sudo apt-get update
+sudo apt-get install build-essential cmake ninja-build perl pkg-config golang-go clang libclang-dev nasm
+cargo build --locked --release --all-features
+```
+
+On macOS, use Xcode Command Line Tools, CMake, Ninja and a Rust toolchain. If bindgen cannot find libclang, set `LIBCLANG_PATH` to the directory containing your toolchain's libclang. Native TUN is Linux-only. See the [build choices](README.md#choose-a-build) for smaller binaries.
+
+Linux musl builds target static deployment. The release workflow builds full and TUN-only binaries for x86-64 and AArch64. Smaller router targets retain the default feature set. Choose the ABI that matches the firmware, including its floating-point ABI. A static binary still needs a compatible CPU, kernel and TUN driver.
+
+When using the macOS-hosted GCC 15.2 ARMv7 musl hard-float toolchain, its C++ runtime may reference `__sync_add_and_fetch_4` after Rust has already selected compiler builtins. For that specific link error, after configuring the ARM cross compiler and sysroot, use the following link order. It selects libgcc's ARM atomic operations before the competing runtime object.
+
+```sh
+cargo rustc --locked --release --bin usque-rs --target armv7-unknown-linux-musleabihf -- \
+  -l gcc -C link-arg=-Wl,-u,__sync_add_and_fetch_4
+```
+
+## First run
+
+1. If a Go device configuration is available, copy it securely to a directory readable only by the service user. Use `chmod 600 config.json`. You can also use the existing file in place with `-c`.
+2. If you need a new device, run `usque-rs register` with the registration feature enabled. Review the service terms in the prompt. A gateway with a TUN-only binary can use a configuration provisioned on another trusted machine.
+3. Run `usque-rs -c config.json doctor --offline`, then `usque-rs -c config.json doctor --require-pq`. The second command opens a real connection. With the netstack feature, add `--probe` for a live DNS and dual-stack HTTPS check.
+4. Try a proxy on an unused loopback port before changing any router policy. For instance, `usque-rs -c config.json socks -b 127.0.0.1 -p 1081` works alongside a different listener on port 1080.
+5. Use `export -o go.json` for the reverse migration from a Rust PKCS#8 device. A successful export does not change the remote device. Keep the original file until you verify the replacement.
+
+## Native TUN on Linux
+
+Check that `/dev/net/tun` exists and the process has the required network administration capability. Pick a free interface name. The following example uses outer IPv4 and only enables inner IPv6.
+
+```sh
+sudo ./usque-rs -c config.json nativetun -n warp6 -F -m 1280 --always-reconnect
+```
+
+In another terminal use `ip -brief address show dev warp6` and `ip -6 route show dev warp6`. The client sets the interface state, configured addresses and MTU using netlink. It installs no default route or DNS settings. The kernel may add routes for the assigned interface addresses.
+
+To test only one IPv6 destination, first check that there is no existing route for the same prefix. Run the removal command only after your own addition succeeds.
+
+```sh
+ip -6 route show exact 2606:4700:4700::1111/128
+sudo ip -6 route add 2606:4700:4700::1111/128 dev warp6
+curl --noproxy '*' --max-time 10 'https://[2606:4700:4700::1111]/cdn-cgi/trace'
+sudo ip -6 route del 2606:4700:4700::1111/128 dev warp6
+```
+
+Keep a route to the outer MASQUE endpoint via the original uplink. Protect management and SSH paths before adding wider routes. A separate routing table or network namespace is a useful staging area. Leave `--persist` off for temporary tests. A persistent interface remains after exit and requires explicit cleanup. With `-I` or `--no-iproute2`, configure link state, addresses, MTU and routing yourself. Use the same MTU on the link and command line.
+
+The default is on-demand connection. The first packet is held during setup within the connection deadline. `--always-reconnect` dials immediately and keeps reconnecting while idle. Backoff starts at `--reconnect-delay` with a 50 ms floor, grows exponentially up to the larger of 30 seconds and the configured delay, and resets after received traffic or a stable session.
+
+## OpenWrt IPv6 gateway
+
+This adapts the original IPv6-only gateway example. The IPv4 uplink continues to carry QUIC. Verify TUN support and install `kmod-tun` with the package manager for the firmware. Test the binary and configuration manually first. Place them under `/root/usque` with permissions 0700 on the directory and binary, and 0600 on the configuration.
+
+The following procd example belongs in `/etc/init.d/usque-rs`.
+
 ```sh
 #!/bin/sh /etc/rc.common
 
 USE_PROCD=1
 START=95
 
-APP_DIR="/root/usque"
-
 start_service() {
     procd_open_instance
-    
-    procd_set_param command /bin/sh -c "cd $APP_DIR && exec ./usque-rs nativetun"
-
+    procd_set_param command /root/usque/usque-rs -c /root/usque/config.json \
+        nativetun -n warp6 -F -m 1280 --always-reconnect
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_set_param respawn
     procd_close_instance
 }
 ```
-5. `chmod +x /etc/init.d/usque-rs`
-6. `/etc/init.d/usque-rs enable && /etc/init.d/usque-rs start`
-7. Check its status using: ` /etc/init.d/usque-rs status`. If not running, check logs with `logread -e usque` and fix your issues.
-8. `ip a show dev tun0` should display the interface.
-9. Go to Network → Interfaces, click _Add new interface_, name: WARP, protocol: Unmanaged; device: tun0 (If it doesn't appear in the dropdown, just type `tun0` manually).
-10. Now that the interface is known by OpenWRT, find it under Network → Interfaces, click Edit, then in Advanced Settings untick _Use Advanced Gateway_ and in Firewall Settings assign the newly created `WARP` interface to the `wan` zone.
-11. In Network → Firewall scroll down to zones, find the one that starts with `wan`, `REJECT`, `reject`, `accept`, `reject` (this will be your `wan` zone) and click Edit. Go to its Advanced Settings and tick _IPv6 Masquerading_. We only get a /128 from Cloudflare (unfortunately), so we have to NAT.
-12. Find your lan interface under Network → Interfaces. Click Edit. Then pick the DHCP Server tab. Under that pick the IPv6 Settings subtab and make sure that RA-Service is set to `server mode`, DHCPv6 service is also set to `server mode` and NDP-Proxy is `disabled`. These were the default values on my end, but making sure. Then switch to the IPv6 RA Settings subtab and switch the Default router to forced. Without that stuff didn't work for me.
-13. Go to Network → Routing. Pick Static IPv6 Routes. Add a new one. For the interface pick `WARP`. Set target to `::/0` to route anything or fine grain it however you want. In Advanced Settings I set the Metric to 10 but you can skip that.
 
-And voila, IPv6 started working on all my IPv6 enabled clients that understood RAs. :)
+Make the init script executable. Start it, check `logread -e usque` and confirm that `warp6` has its IPv6 address before enabling startup at boot.
+
+In LuCI, add an unmanaged interface for `warp6` and use a firewall zone with only the forwarding you intend. A single assigned /128 cannot be delegated as a LAN prefix. The original gateway used IPv6 masquerading on its egress zone and router advertisements on the LAN. Check the current firewall and existing IPv6 prefix delegation before adopting those settings. Test a single destination first, then choose the route metric and prefixes for your network. Preserve native IPv4 and the management path. Remove any routes and LAN advertisements added for this setup before disabling the service.
+
+## Hooks
+
+Supply an executable path with `--on-connect` or `--on-disconnect`. The client invokes it directly without arguments or an intervening shell. Use absolute paths and restrict write access to hook files. Each process gets a fixed PATH, closed stdin and up to five seconds to finish.
+
+| Variable | Value |
+| --- | --- |
+| `USQUE_EVENT` | `connect` or `disconnect` |
+| `USQUE_MODE` | The proxy or TUN command |
+| `USQUE_IFACE` | Native interface name, empty in proxy modes |
+| `USQUE_IPV4`, `USQUE_IPV6` | Configured inner addresses, empty for disabled families |
+| `USQUE_ENDPOINT` | Outer UDP address and port |
+| `USQUE_TARGET` | Selected destination IP and port for L4 streams only |
+
+IP hooks run in session order. A slow connect hook delays the first packet, so keep it short. L4 hooks use a separate bounded queue and reserve disconnect capacity before publishing each connect event. A full queue skips the pair and emits a warning. Forced termination may prevent a disconnect event. Avoid logging credentials or full application URLs from a hook.
+
+## Troubleshooting
+
+| Observation | Next check |
+| --- | --- |
+| Offline validation fails | Check the JSON file, device key encoding, PEM endpoint key and configured address families. |
+| Pin validation fails | Check whether the configuration belongs to the endpoint. Verify the enrollment before rotating any key. |
+| QUIC handshake times out | Check the selected outer family, UDP port, permitted egress and return route. |
+| CONNECT-IP works but a proxy request fails | Verify the DNS mode and test a numeric target. Check authentication, UDP support and inner address families. |
+| Large packets fail | Start at inner MTU 1280 and inspect the maximum inner datagram reported by `doctor`. Check ICMP delivery and the path MTU. |
+| `CONFIG.pending` exists | Preserve it and follow the [enrollment recovery steps](README.md#inspect-and-manage-a-device). |
+
+For a repeatable test with a local QUIC peer and no external account, follow [validation](docs/validation.md).
