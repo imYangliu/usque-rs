@@ -127,9 +127,11 @@ impl State {
     fn now(&self) -> Instant {
         Instant::from_micros(self.origin.elapsed().as_micros() as i64)
     }
-    fn wake(&self) {
-        if let Some(reader) = &self.reader {
-            reader.wake_by_ref();
+    fn wake(&mut self) {
+        // A single device drains this queue. More packets before its next
+        // Pending poll do not require additional executor notifications.
+        if let Some(reader) = self.reader.take() {
+            reader.wake();
         }
     }
     fn check(&self, endpoint: SocketAddr) -> io::Result<()> {

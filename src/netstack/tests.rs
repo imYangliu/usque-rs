@@ -321,3 +321,36 @@ async fn delayed_dns_preserves_a_burst_of_socks_datagrams() -> anyhow::Result<()
     task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_burst_wakes_the_waiting_device_only_once() -> anyhow::Result<()> {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Wake},
+    };
+    #[derive(Default)]
+    struct Calls(AtomicUsize);
+    impl Wake for Calls {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (stack, mut dev) = pair(10)?;
+    let socket = stack.udp(1555)?;
+    let calls = Arc::new(Calls::default());
+    let waker = Waker::from(calls.clone());
+    for cycle in 1..=2 {
+        assert!(dev
+            .poll_frame(&mut Context::from_waker(&waker))
+            .is_pending());
+        for i in 0..8 {
+            socket.send_to(&[i], "192.0.2.11:53".parse()?).await?;
+        }
+        assert_eq!(calls.0.load(Ordering::Relaxed), cycle);
+        for i in 0..8 {
+            let packet = std::future::poll_fn(|cx| dev.poll_frame(cx)).await;
+            assert_eq!(packet.as_ref()[28], i);
+        }
+    }
+    Ok(())
+}

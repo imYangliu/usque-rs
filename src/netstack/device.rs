@@ -113,10 +113,10 @@ impl VirtualTun {
         let mut guard = self.stack.state();
         let state = &mut *guard;
         if state.outbound.packets.is_empty() {
-            state.reader = Some(cx.waker().clone());
             state.reap();
             state.egress();
             if state.outbound.packets.is_empty() {
+                state.reader = Some(cx.waker().clone());
                 let delay = state.iface.poll_delay(state.now(), &state.sockets);
                 let cleanup =
                     (!state.closing.is_empty()).then(|| smoltcp::time::Duration::from_secs(1));
