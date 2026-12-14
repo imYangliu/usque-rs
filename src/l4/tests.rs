@@ -149,3 +149,100 @@ async fn refused_and_abandoned_streams_are_reclaimed_on_a_live_session() -> anyh
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn four_draining_sessions_leave_room_for_a_fresh_dial() -> anyhow::Result<()> {
+    let peer = Peer::start(true, false).await?;
+    let client = Client::new(peer.tls.clone(), peer.options.clone())?;
+    timeout(Duration::from_secs(5), async {
+        let mut held = Vec::new();
+        for _ in 0..super::MAX_DRAINING {
+            let mut stream = client.connect("192.0.2.1:4321".parse()?).await?;
+            stream.write_all(b"a").await?;
+            assert_eq!(stream.read_u8().await?, b'a');
+            held.push(stream);
+        }
+        let next = timeout(
+            Duration::from_secs(1),
+            client.connect("192.0.2.1:443".parse()?),
+        )
+        .await??;
+        held.push(next);
+        for mut s in held {
+            s.write_all(b"b").await?;
+            assert_eq!(s.read_u8().await?, b'b');
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_drain_budget_fails_fast_and_recovers() -> anyhow::Result<()> {
+    let peer = Peer::start(true, false).await?;
+    let client = Client::new(peer.tls.clone(), peer.options.clone())?;
+    timeout(Duration::from_secs(6), async {
+        let mut held = Vec::new();
+        for _ in 0..=super::MAX_DRAINING {
+            let mut s = client.connect("192.0.2.1:4321".parse()?).await?;
+            s.write_all(b"a").await?;
+            assert_eq!(s.read_u8().await?, b'a');
+            held.push(s);
+        }
+        let dest = "192.0.2.1:443".parse()?;
+        let busy = timeout(Duration::from_millis(300), client.connect(dest)).await?;
+        assert_eq!(busy.err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            peer.requests.len(),
+            held.len(),
+            "busy request must never reach the peer"
+        );
+        held.pop();
+        loop {
+            match client.connect(dest).await {
+                Ok(mut stream) => {
+                    stream.write_all(b"b").await?;
+                    assert_eq!(stream.read_u8().await?, b'b');
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        assert_eq!(peer.requests.len(), super::MAX_DRAINING + 2);
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_wakes_a_session_without_incoming_data() -> anyhow::Result<()> {
+    let mut peer = Peer::start(true, false).await?;
+    let mut worker =
+        super::Worker::new(super::Session::connect(&peer.tls, &peer.options, false).await?);
+    let (reply, response) = tokio::sync::oneshot::channel();
+    assert!(worker
+        .submit(super::Request {
+            addr: "192.0.2.201:443".parse()?,
+            reply
+        })
+        .is_none());
+    worker.session.wire.flush().await?;
+    timeout(Duration::from_secs(2), peer.requests.recv())
+        .await?
+        .unwrap();
+    drop(response);
+    timeout(Duration::from_millis(500), async {
+        while !worker.streams.is_empty() {
+            worker.wait().await?;
+            worker.pump()?;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}

@@ -74,22 +74,27 @@ impl Client {
 
 async fn driver(tls: TlsMaterial, opts: Options, mut requests: mpsc::Receiver<Request>) {
     let mut draining = JoinSet::new();
-    let mut next = None;
+    let mut next: Option<Request> = None;
     loop {
-        // Retired sessions continue to pump their own streams. Bound them
-        // even if the peer sends GOAWAY immediately on every connection.
-        while draining.len() >= MAX_DRAINING {
-            draining.join_next().await;
-        }
-        while draining.try_join_next().is_some() {}
         let first = match next.take() {
             Some(pending) => pending,
-            None => match requests.recv().await {
-                Some(r) => r,
-                None => break,
+            None => tokio::select! {
+                request=requests.recv() => match request { Some(r) => r, None => break },
+                _=draining.join_next(), if !draining.is_empty() => continue,
             },
         };
         if first.reply.is_closed() {
+            continue;
+        }
+        // Keep one slot for a live session in addition to MAX_DRAINING.
+        // If that last session also retired with live streams, never park
+        // the request queue waiting for a long-running stream to finish.
+        while draining.try_join_next().is_some() {}
+        if draining.len() > MAX_DRAINING {
+            let _ = first.reply.send(Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "all HTTP/3 sessions are draining",
+            )));
             continue;
         }
         let session = match Session::connect(&tls, &opts, false).await {
