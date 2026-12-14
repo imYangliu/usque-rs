@@ -25,6 +25,8 @@
 )]
 //! usque-rs - MASQUE (CONNECT-IP) client for Cloudflare WARP.
 
+#[cfg(feature = "registration")]
+mod account_cli;
 #[cfg(target_os = "linux")]
 mod tun_device;
 
@@ -98,6 +100,10 @@ enum Commands {
         #[arg(long, value_enum, requires = "regen_key")]
         key_type: Option<KeyType>,
     },
+    #[cfg(feature = "registration")]
+    /// Inspect a WARP account or manage its license.
+    #[command(subcommand)]
+    Account(account_cli::AccountCommand),
     /// Export a Go-compatible configuration to a new private file.
     Export {
         #[arg(short, long)]
@@ -426,6 +432,8 @@ async fn main() -> Result<()> {
                 .await?;
             log::info!("refreshed {path}");
         }
+        #[cfg(feature = "registration")]
+        Commands::Account(command) => command.run(path).await?,
         Commands::Export { output } => {
             let mut cfg = Config::load(path)?;
             let key = tls::device_key(&cfg)?;

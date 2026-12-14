@@ -147,6 +147,7 @@ fn help_matches_the_selected_features() {
     assert!(help.contains("nativetun") && help.contains("doctor"));
     assert_eq!(help.contains("l4-socks"), cfg!(feature = "l4"));
     assert_eq!(help.contains("register"), cfg!(feature = "registration"));
+    assert_eq!(help.contains("account"), cfg!(feature = "registration"));
 }
 
 fn fixture() -> serde_json::Value {
@@ -374,4 +375,84 @@ async fn listener_recovers_after_the_child_reaches_its_fd_limit() -> anyhow::Res
     let _new = timeout(Duration::from_secs(2), greet()).await??;
     child.kill().await?;
     Ok(())
+}
+
+#[cfg(feature = "registration")]
+#[test]
+fn account_help_and_license_sources() {
+    for (args, expected) in [
+        (vec!["account"], vec!["info", "devices", "set", "reset"]),
+        (
+            vec!["account", "set"],
+            vec!["LICENSE-KEY", "--license-file <FILE>"],
+        ),
+        (vec!["account", "info"], vec!["--json"]),
+        (vec!["account", "devices"], vec!["--json"]),
+    ] {
+        let output = cli().args(args).arg("--help").output().unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for text in expected {
+            assert!(help.contains(text), "{help}");
+        }
+    }
+    for args in [
+        vec!["set"],
+        vec!["set", "test-key", "--license-file", "unused"],
+        vec!["set", "--license-file"],
+        vec!["reset", "--json"],
+    ] {
+        let output = cli().arg("account").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("test-key"));
+    }
+}
+
+#[cfg(feature = "registration")]
+#[test]
+fn account_commands_validate_credentials_and_secret_files_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut cfg = fixture();
+    cfg["access_token"] = "".into();
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let run = |args: &[&str], expected: &str| {
+        let output = cli()
+            .arg("account")
+            .args(args)
+            .arg("-c")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("secret-marker"));
+    };
+    for args in [
+        vec!["info", "--json"],
+        vec!["devices", "--json"],
+        vec!["set", "secret-marker"],
+        vec!["reset"],
+    ] {
+        run(&args, "missing access token");
+    }
+    let keyfile = dir.path().join("key");
+    let args = ["set", "--license-file", keyfile.to_str().unwrap()];
+    for (contents, error) in [
+        ("secret-marker\r\n".to_owned(), "missing access token"),
+        (String::new(), "one non-empty line"),
+        ("secret-marker\nsecond".to_owned(), "one non-empty line"),
+        ("x".repeat(258), "secret file too large"),
+    ] {
+        std::fs::write(&keyfile, contents).unwrap();
+        run(&args, error);
+    }
+    cfg["access_token"] = "test-only".into();
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    std::fs::write(&keyfile, "secret-marker with space").unwrap();
+    run(&args, "invalid license key");
+    run(&["set", "secret-marker\n"], "invalid license key");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), cfg.to_string());
 }
