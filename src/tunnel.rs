@@ -23,7 +23,7 @@ mod device;
 use device::{read_first, read_ready, Device, Native};
 
 #[cfg(all(test, target_os = "linux"))]
-mod offline;
+pub(crate) mod offline;
 #[cfg(feature = "netstack")]
 mod probe;
 #[cfg(feature = "netstack")]

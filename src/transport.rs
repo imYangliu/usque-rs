@@ -156,6 +156,32 @@ impl Wire {
         };
         let socket = UdpSocket::bind(bind).await?;
         socket.connect(opts.endpoint).await?;
+        #[cfg(target_os = "linux")]
+        if opts.discover_pmtu {
+            use rustix::net::sockopt as ip;
+            // Do not let local fragmentation make an oversized probe succeed.
+            let (df, mtu, overhead) = if opts.endpoint.is_ipv6() {
+                (
+                    ip::set_ipv6_mtu_discover(&socket, ip::Ipv6PathMtuDiscovery::DO),
+                    ip::ipv6_mtu(&socket),
+                    48,
+                )
+            } else {
+                (
+                    ip::set_ip_mtu_discover(&socket, ip::Ipv4PathMtuDiscovery::DO),
+                    ip::ip_mtu(&socket),
+                    28,
+                )
+            };
+            if let Ok(mtu) = mtu {
+                let local = (mtu as usize).saturating_sub(overhead);
+                ensure!(local >= 1200, "local MTU cannot carry QUIC Initial");
+                config.set_max_send_udp_payload_size(opts.max_udp_payload.min(local));
+            }
+            if let Err(e) = df {
+                log::debug!("UDP don't-fragment option unavailable: {e}");
+            }
+        }
         let sock = SockRef::from(&socket);
         for result in [
             sock.set_recv_buffer_size(2 << 20),
@@ -336,13 +362,16 @@ impl Wire {
                 self.pending = Some(packet);
                 return Ok(());
             }
-            // A PMTU probe can exceed the local link limit. Let quiche
-            // observe this as a lost probe and reduce the size.
+            // The recovery limit may already include the current probe.
+            // Only treat probes above the validated path MTU as lost.
             #[cfg(target_os = "linux")]
             if result
                 .as_ref()
                 .is_err_and(|e| e.raw_os_error() == Some(libc::EMSGSIZE))
-                && n > self.conn.max_send_udp_payload_size()
+                && self
+                    .conn
+                    .path_stats()
+                    .any(|path| path.active && n > path.pmtu)
             {
                 continue;
             }
@@ -398,6 +427,41 @@ mod tests {
     use crate::config::Config;
     use crate::tls::{prepare_tls_material, KeyType};
     use base64::Engine;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a fresh network namespace to lower the route MTU"]
+    async fn linux_mtu_shrinks_after_socket_creation() -> Result<()> {
+        use crate::tunnel::offline::{ip, isolated};
+        isolated().await?;
+        let mut peer = crate::test_peer::Peer::start(true, true).await?;
+        peer.options.max_udp_payload = 1600;
+        let (mut cfg, info) = peer.tls.quic_config(false)?;
+        cfg.set_application_protos(h3::APPLICATION_PROTOCOL)?;
+        cfg.set_max_send_udp_payload_size(peer.options.max_udp_payload);
+        cfg.discover_pmtu(true);
+        cfg.set_initial_max_streams_uni(100);
+        cfg.set_initial_max_stream_data_uni(1_000_000);
+        cfg.set_initial_max_data(10_000_000);
+        let mut wire = Wire::open(&peer.options, &mut cfg).await?;
+        ip(&["link", "set", "lo", "mtu", "1500"]).await?;
+        timeout(Duration::from_secs(8), async {
+            wire.handshake(&info).await?;
+            info.check(&wire.conn, false)?;
+            while wire.conn.pmtu().is_none() {
+                wire.flush()?;
+                wire.wait().await?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        ensure!(
+            (1326..=1472).contains(&wire.conn.pmtu().unwrap()),
+            "incorrect probe limit"
+        );
+        wire.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_delayed_datagram_is_neither_overwritten_nor_replayed() -> Result<()> {

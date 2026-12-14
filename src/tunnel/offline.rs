@@ -13,7 +13,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-async fn ip(args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) async fn ip(args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("ip").args(args).output().await?;
     ensure!(
         output.status.success(),
@@ -23,7 +23,7 @@ async fn ip(args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-async fn isolated() -> Result<()> {
+pub(crate) async fn isolated() -> Result<()> {
     ensure!(
         fs::read_link("/proc/self/ns/net")? != fs::read_link("/proc/1/ns/net")?,
         "run in a fresh network namespace, see SETUP_NOTES.md"

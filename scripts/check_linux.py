@@ -56,6 +56,7 @@ def main():
     targets = [
         ("tunnel_mtu", "linux_tun_boundaries", None),
         ("lib", "tunnel::offline::linux_native_link", files["bin"]),
+        ("lib", "transport::tests::linux_mtu_shrinks_after_socket_creation", None),
         ("lib", "tunnel::offline::linux_offline_echo", files["echo"]),
     ]
     prefix = [] if os.geteuid() == 0 else ["sudo"]

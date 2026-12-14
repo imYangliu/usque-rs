@@ -50,7 +50,7 @@ hex = { optional = true, version = "0.4" }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process", "time"] }
+rustix = { version = "1", features = ["process", "time", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
