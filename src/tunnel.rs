@@ -1,4 +1,4 @@
-//! Native CONNECT-IP over HTTP/3. The driver owns both ends, so cancellation
+//! CONNECT-IP over HTTP/3 and HTTP/2. The driver owns both ends, so cancellation
 //! cannot leave a reader, a stats task or an extra network connection behind.
 use std::{
     io,
@@ -16,10 +16,12 @@ use crate::{
     datagram::{parse_datagram, Datagram, Prefix},
     icmp, packet,
     tls::TlsMaterial,
-    transport::{status, Options, Session},
+    transport::{http2, status, Options, Session, Transport},
 };
 
+mod capsule;
 mod device;
+mod h2;
 use device::{read_first, read_ready, Device, Native};
 
 #[cfg(all(test, target_os = "linux"))]
@@ -30,13 +32,24 @@ mod probe;
 pub use probe::Probe;
 
 pub struct Tunnel {
+    backend: Backend,
+    group: &'static str,
+    handshake_time: Duration,
+    link: IpLink,
+    started: Instant,
+    stats: Stats,
+}
+
+enum Backend {
+    Http3(Box<Http3>),
+    Http2(http2::Channel),
+}
+
+struct Http3 {
     session: Session,
     stream: u64,
     prefix: Prefix,
-    link: IpLink,
     established: bool,
-    started: Instant,
-    stats: Stats,
 }
 
 #[derive(Default, Debug)]
@@ -51,8 +64,7 @@ struct Stats {
     congested: u64,
 }
 
-/// A packet which has not yet been given to QUIC. Never retry a datagram
-/// after it has been accepted by QUIC (it may have been delivered).
+/// Retain the first packet during connection setup. Never replay submitted data.
 struct PendingPacket {
     frame: Datagram,
     since: Instant,
@@ -138,6 +150,139 @@ impl Tunnel {
 
     async fn open(tls: &TlsMaterial, opts: &Options, link: IpLink) -> Result<Self> {
         let started = Instant::now();
+        let (backend, group, handshake_time) = match opts.transport {
+            Transport::Http3 => {
+                let h3 = Http3::open(tls, opts, link).await?;
+                let group = h3.session.group;
+                let time = h3.session.handshake_time;
+                (Backend::Http3(Box::new(h3)), group, time)
+            }
+            Transport::Http2 => {
+                let mut session = http2::Session::connect(tls, opts).await?;
+                let channel = h2::connect(&mut session).await?;
+                (
+                    Backend::Http2(channel),
+                    session.group,
+                    session.handshake_time,
+                )
+            }
+        };
+        Ok(Self {
+            backend,
+            group,
+            handshake_time,
+            link,
+            started,
+            stats: Stats::default(),
+        })
+    }
+
+    pub fn ip_limit(&self) -> Result<usize> {
+        match &self.backend {
+            Backend::Http3(h3) => h3.ip_limit(),
+            Backend::Http2(_) => Ok(self.link.mtu),
+        }
+    }
+
+    pub fn key_exchange(&self) -> &'static str {
+        self.group
+    }
+    pub fn handshake_time(&self) -> Duration {
+        self.handshake_time
+    }
+    pub fn path_mtu(&self) -> Option<usize> {
+        match &self.backend {
+            Backend::Http3(h3) => h3.session.wire.conn.pmtu(),
+            Backend::Http2(_) => None,
+        }
+    }
+
+    fn report(&self) {
+        self.stats.report(self.started, &self.backend);
+    }
+
+    pub async fn close(&mut self) {
+        match &mut self.backend {
+            Backend::Http3(h3) => h3.session.wire.close().await,
+            Backend::Http2(channel) => channel.driver.abort(),
+        }
+    }
+
+    async fn forward(
+        &mut self,
+        dev: &mut impl Device,
+        pending: &mut Option<PendingPacket>,
+        stats_period: Duration,
+    ) -> Result<()> {
+        let mtu = self.link.mtu;
+        let mut tick = tokio::time::interval(if stats_period.is_zero() {
+            Duration::from_secs(3600)
+        } else {
+            stats_period
+        });
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.reset();
+        let mut h2 = h2::Transfer::default();
+        loop {
+            match &mut self.backend {
+                Backend::Http2(channel) => {
+                    if h2
+                        .step(channel, dev, pending, self.link, &mut self.stats, &mut tick)
+                        .await?
+                        && !stats_period.is_zero()
+                    {
+                        self.report();
+                    }
+                }
+                Backend::Http3(h3) => {
+                    h3.control()?;
+                    let cap = h3.ip_limit()?.min(mtu);
+                    if cap < self.link.minimum {
+                        bail!(
+                            "path MTU fell below the minimum inner payload of {} bytes",
+                            self.link.minimum
+                        );
+                    }
+                    if let Some(frame) = pending.take() {
+                        const BURST: usize = 16;
+                        let since = frame.since;
+                        h3.submit(dev.writer(), frame, cap, self.link, &mut self.stats)
+                            .await?;
+                        for _ in 1..BURST {
+                            if h3.session.wire.conn.is_dgram_send_queue_full() {
+                                break;
+                            }
+                            let Some(frame) = read_ready(dev).await? else {
+                                break;
+                            };
+                            h3.submit(
+                                dev.writer(),
+                                PendingPacket { frame, since },
+                                cap,
+                                self.link,
+                                &mut self.stats,
+                            )
+                            .await?;
+                        }
+                    }
+                    // Flush before waiting: the very first DNS query may be the
+                    // only packet this application ever submits.
+                    h3.session.wire.flush()?;
+                    h3.drain(dev.writer(), self.link, &mut self.stats).await?;
+                    let can_read = !h3.session.wire.conn.is_dgram_send_queue_full();
+                    tokio::select! {
+                        r=h3.session.wire.wait()=>r?,
+                        packet = read_first(dev), if can_read => *pending = Some(packet?),
+                        _=tick.tick(),if !stats_period.is_zero()=>self.report(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Http3 {
+    async fn open(tls: &TlsMaterial, opts: &Options, link: IpLink) -> Result<Self> {
         let mut session = Session::connect(tls, opts, true).await?;
         let request = [
             Header::new(b":method", b"CONNECT"),
@@ -155,10 +300,7 @@ impl Tunnel {
             session,
             stream,
             prefix: Prefix::new(stream / 4)?,
-            link,
             established: false,
-            started,
-            stats: Stats::default(),
         };
         loop {
             tunnel.control()?;
@@ -192,16 +334,6 @@ impl Tunnel {
             .dgram_max_writable_len()
             .context("QUIC datagrams unavailable")?;
         Ok(self.prefix.ip_limit(n))
-    }
-
-    pub fn key_exchange(&self) -> &'static str {
-        self.session.group
-    }
-    pub fn handshake_time(&self) -> Duration {
-        self.session.handshake_time
-    }
-    pub fn path_mtu(&self) -> Option<usize> {
-        self.session.wire.conn.pmtu()
     }
 
     fn control(&mut self) -> Result<()> {
@@ -257,41 +389,31 @@ impl Tunnel {
         dev: &mut (impl AsyncWrite + Unpin),
         mut packet: PendingPacket,
         cap: usize,
+        link: IpLink,
+        stats: &mut Stats,
     ) -> Result<()> {
-        let payload = packet.frame.payload_mut();
-        let len = payload.len();
-        if self.link.disabled(payload) {
-            self.stats.filtered += 1;
+        if !stats.prepare(dev, &mut packet.frame, link, cap).await? {
             return Ok(());
         }
-        if len > cap {
-            if packet::validate_incoming(payload).is_err() {
-                self.stats.invalid += 1;
-                return Ok(());
-            }
-            self.stats.too_big += 1;
-            if let Some(error) = icmp::compose_icmp_too_large(payload, u16::try_from(cap)?) {
-                write_packet(dev, &error).await?;
-            }
-            return Ok(());
-        }
-        if packet::prepare_outgoing(payload).is_err() {
-            self.stats.invalid += 1;
-            return Ok(());
-        }
+        let len = packet.frame.as_ref().len();
         packet.frame.finish(&self.prefix, len);
         match self.session.wire.conn.dgram_send_buf(packet.frame) {
             Ok(()) => {
-                self.stats.tx += 1;
-                self.stats.tx_bytes += len as u64;
+                stats.tx += 1;
+                stats.tx_bytes += len as u64;
             }
-            Err(quiche::Error::Done) => self.stats.congested += 1,
+            Err(quiche::Error::Done) => stats.congested += 1,
             Err(e) => return Err(e.into()),
         }
         Ok(())
     }
 
-    async fn drain(&mut self, dev: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    async fn drain(
+        &mut self,
+        dev: &mut (impl AsyncWrite + Unpin),
+        link: IpLink,
+        stats: &mut Stats,
+    ) -> Result<()> {
         let conn = &mut self.session.wire.conn;
         loop {
             let frame = match conn.dgram_recv_buf() {
@@ -299,83 +421,82 @@ impl Tunnel {
                 Err(quiche::Error::Done) => break,
                 Err(e) => return Err(e.into()),
             };
-            let Some(payload) = parse_datagram(frame.as_ref(), self.stream / 4)
-                .filter(|p| packet::validate_incoming(p).is_ok())
-            else {
-                self.stats.invalid += 1;
+            let Some(payload) = parse_datagram(frame.as_ref(), self.stream / 4) else {
+                stats.invalid += 1;
                 continue;
             };
-            if self.link.disabled(payload) {
-                self.stats.filtered += 1;
-                continue;
+            stats.inject(dev, payload, link).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Stats {
+    async fn prepare(
+        &mut self,
+        dev: &mut (impl AsyncWrite + Unpin),
+        frame: &mut Datagram,
+        link: IpLink,
+        cap: usize,
+    ) -> Result<bool> {
+        let payload = frame.payload_mut();
+        let len = payload.len();
+        if link.disabled(payload) {
+            self.filtered += 1;
+            return Ok(false);
+        }
+        if len > cap {
+            if packet::validate_incoming(payload).is_err() {
+                self.invalid += 1;
+                return Ok(false);
             }
+            self.too_big += 1;
+            if let Some(error) = icmp::compose_icmp_too_large(payload, u16::try_from(cap)?) {
+                write_packet(dev, &error).await?;
+            }
+            return Ok(false);
+        }
+        if packet::prepare_outgoing(payload).is_err() {
+            self.invalid += 1;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn inject(
+        &mut self,
+        dev: &mut (impl AsyncWrite + Unpin),
+        payload: &[u8],
+        link: IpLink,
+    ) -> Result<()> {
+        if packet::validate_incoming(payload).is_err() {
+            self.invalid += 1;
+        } else if link.disabled(payload) {
+            self.filtered += 1;
+        } else {
             write_packet(dev, payload).await?;
-            self.stats.rx += 1;
-            self.stats.rx_bytes += payload.len() as u64;
+            self.rx += 1;
+            self.rx_bytes += payload.len() as u64;
         }
         Ok(())
     }
 
-    fn report(&self) {
-        let q = self.session.wire.conn.stats();
-        let s = &self.stats;
-        log::info!("tunnel uptime={}s tx={} tx_bytes={} rx={} rx_bytes={} invalid={} filtered={} too_big={} queue_drops={} lost={} retrans={} udp_pmtu={:?}",
-            self.started.elapsed().as_secs(),s.tx,s.tx_bytes,s.rx,s.rx_bytes,s.invalid,s.filtered,s.too_big,s.congested,q.lost,q.retrans,self.path_mtu());
-    }
-
-    async fn forward(
-        &mut self,
-        dev: &mut impl Device,
-        pending: &mut Option<PendingPacket>,
-        stats_period: Duration,
-    ) -> Result<()> {
-        let mtu = self.link.mtu;
-        let mut tick = tokio::time::interval(if stats_period.is_zero() {
-            Duration::from_secs(3600)
-        } else {
-            stats_period
-        });
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.reset();
-        loop {
-            self.control()?;
-            let cap = self.ip_limit()?.min(mtu);
-            if cap < self.link.minimum {
-                bail!(
-                    "path MTU fell below the minimum inner payload of {} bytes",
-                    self.link.minimum
-                );
+    fn report(&self, started: Instant, backend: &Backend) {
+        let detail = match backend {
+            Backend::Http2(_) => "transport=http2".to_owned(),
+            Backend::Http3(h3) => {
+                let conn = &h3.session.wire.conn;
+                let q = conn.stats();
+                format!(
+                    "transport=http3 lost={} retrans={} udp_pmtu={:?}",
+                    q.lost,
+                    q.retrans,
+                    conn.pmtu()
+                )
             }
-            if let Some(frame) = pending.take() {
-                const BURST: usize = 16;
-                let since = frame.since;
-                self.submit(dev.writer(), frame, cap).await?;
-                for _ in 1..BURST {
-                    if self.session.wire.conn.is_dgram_send_queue_full() {
-                        break;
-                    }
-                    let Some(frame) = read_ready(dev).await? else {
-                        break;
-                    };
-                    self.submit(dev.writer(), PendingPacket { frame, since }, cap)
-                        .await?;
-                }
-            }
-            // Flush before waiting: the very first DNS query may be the
-            // only packet this application ever submits.
-            self.session.wire.flush()?;
-            self.drain(dev.writer()).await?;
-            let can_read = !self.session.wire.conn.is_dgram_send_queue_full();
-            tokio::select! {
-                r=self.session.wire.wait()=>r?,
-                packet = read_first(dev), if can_read => *pending = Some(packet?),
-                _=tick.tick(),if !stats_period.is_zero()=>self.report(),
-            }
-        }
-    }
-
-    pub async fn close(&mut self) {
-        self.session.wire.close().await;
+        };
+        log::info!("tunnel uptime={}s tx={} tx_bytes={} rx={} rx_bytes={} invalid={} filtered={} too_big={} queue_drops={} {detail}",
+            started.elapsed().as_secs(),self.tx,self.tx_bytes,self.rx,self.rx_bytes,self.invalid,self.filtered,self.too_big,self.congested);
     }
 }
 
@@ -642,14 +763,20 @@ async fn ready_small_packets_share_quic_packets_without_waiting_for_another_read
     let mut dev = Burst { next: 0, tx };
     let mut dev = Native::new(&mut dev, 1280);
     let mut first = Some(read_first(&mut dev).await?);
-    let before = tun.session.wire.conn.stats().sent;
+    let sent_count = |tun: &Tunnel| {
+        let Backend::Http3(h3) = &tun.backend else {
+            unreachable!()
+        };
+        h3.session.wire.conn.stats().sent
+    };
+    let before = sent_count(&tun);
     tokio::select! {
         r=tun.forward(&mut dev,&mut first,Duration::ZERO)=>panic!("early disconnect {r:?}"),
         r=timeout(Duration::from_secs(2),async{
             for i in 0..16 {assert_eq!(rx.recv().await, Some(i));}
         })=>r?,
     }
-    let sent = tun.session.wire.conn.stats().sent - before;
+    let sent = sent_count(&tun) - before;
     assert!(
         sent < 8,
         "expected coalesced DATAGRAMs, sent {sent} packets"

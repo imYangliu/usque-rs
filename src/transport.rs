@@ -1,5 +1,6 @@
 //! One QUIC connection, driven by one task. All protocol users share the
 //! handshake, certificate pinning, UDP I/O and timer behavior.
+pub(crate) mod http2;
 mod pacing;
 use anyhow::{bail, ensure, Context, Result};
 use boring::rand::rand_bytes;
@@ -28,8 +29,17 @@ pub enum CongestionControl {
     Bbr2,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Http3,
+    Http2,
+}
+
 #[derive(Clone)]
 pub struct Options {
+    pub transport: Transport,
     pub endpoint: SocketAddr,
     pub sni: String,
     pub connect_timeout: Duration,
@@ -44,6 +54,7 @@ pub struct Options {
 impl Options {
     pub fn new(endpoint: SocketAddr, sni: &str) -> Self {
         Self {
+            transport: Transport::default(),
             endpoint,
             sni: sni.into(),
             connect_timeout: Duration::from_secs(15),
@@ -61,8 +72,9 @@ impl Options {
             self.endpoint.port() != 0 && !self.sni.is_empty() && !self.sni.contains('\0'),
             "invalid endpoint or SNI"
         );
+        // UDP payload, PMTU and congestion control only configure HTTP/3.
         ensure!(
-            (1350..=16383).contains(&self.max_udp_payload),
+            self.transport == Transport::Http2 || (1350..=16383).contains(&self.max_udp_payload),
             "UDP payload cap must be between 1350 and 16383"
         );
         ensure!(
@@ -72,7 +84,7 @@ impl Options {
         ensure!(
             self.idle_timeout.as_millis() > self.keepalive.as_millis()
                 && (self.keepalive.is_zero() || self.keepalive.as_millis() > 0),
-            "idle timeout must exceed keepalive at QUIC millisecond precision"
+            "idle timeout must exceed keepalive at millisecond precision"
         );
         Ok(())
     }

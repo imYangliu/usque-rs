@@ -65,7 +65,8 @@ use boring::{
     bn::BigNum,
     hash::MessageDigest,
     ssl::{
-        SslAlert, SslContextBuilder, SslInfoCallbackMode, SslMethod, SslVerifyError, SslVerifyMode,
+        SslAlert, SslConnector, SslContextBuilder, SslInfoCallbackMode, SslMethod, SslVerifyError,
+        SslVerifyMode,
     },
     x509::{X509Name, X509},
 };
@@ -114,10 +115,14 @@ impl Handshake {
         conn: &quiche::Connection<impl quiche::BufFactory>,
         require_pq: bool,
     ) -> Result<&'static str> {
+        self.check_peer(conn.peer_cert().is_some(), require_pq)
+    }
+
+    fn check_peer(&self, present: bool, require_pq: bool) -> Result<&'static str> {
         if let Some(reason) = self.pin_error.get() {
             anyhow::bail!("{reason}");
         }
-        ensure!(conn.peer_cert().is_some(), "endpoint sent no certificate");
+        ensure!(present, "endpoint sent no certificate");
         let group = self
             .group
             .get()
@@ -142,6 +147,17 @@ impl TlsMaterial {
 
     pub fn quic_config(&self, require_pq: bool) -> Result<(quiche::Config, Handshake)> {
         let mut tls = SslContextBuilder::new(SslMethod::tls())?;
+        let info = self.configure(&mut tls, require_pq)?;
+        let config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
+        Ok((config, info))
+    }
+
+    fn configure(&self, tls: &mut SslContextBuilder, require_pq: bool) -> Result<Handshake> {
+        tls.set_curves_list(if require_pq {
+            "X25519MLKEM768"
+        } else {
+            "X25519MLKEM768:X25519:P-256:P-384"
+        })?;
         let cert = client_certificate(&self.key)?;
         tls.set_certificate(&cert)?;
         tls.set_private_key(&self.key)?;
@@ -165,14 +181,36 @@ impl TlsMaterial {
                 }
             }
         });
-        let mut config =
-            quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
-        config.set_curves_list(if require_pq {
-            "X25519MLKEM768"
-        } else {
-            "X25519MLKEM768:X25519:P-256:P-384"
-        })?;
-        Ok((config, info))
+        Ok(info)
+    }
+
+    fn h2_connector(&self, require_pq: bool) -> Result<(SslConnector, Handshake)> {
+        let mut tls = SslConnector::builder(SslMethod::tls())?;
+        tls.set_alpn_protos(b"\x02h2")?;
+        let info = self.configure(&mut tls, require_pq)?;
+        Ok((tls.build(), info))
+    }
+
+    pub(crate) async fn connect_h2(
+        &self,
+        opts: &crate::transport::Options,
+    ) -> Result<(tokio_boring::SslStream<tokio::net::TcpStream>, &'static str)> {
+        let (connector, info) = self.h2_connector(opts.require_pq)?;
+        let socket = tokio::net::TcpStream::connect(opts.endpoint).await?;
+        socket.set_nodelay(true)?;
+        let stream = tokio_boring::connect(connector.configure()?, &opts.sni, socket)
+            .await
+            .map_err(|err| match info.failure() {
+                Some(reason) => anyhow::anyhow!("{reason}"),
+                None => anyhow::anyhow!("HTTP/2 TLS handshake failed: {err}"),
+            })?;
+        let ssl = stream.ssl();
+        let group = info.check_peer(ssl.peer_certificate().is_some(), opts.require_pq)?;
+        ensure!(
+            ssl.selected_alpn_protocol() == Some(b"h2"),
+            "endpoint did not negotiate h2 ALPN"
+        );
+        Ok((stream, group))
     }
 }
 #[cfg(test)]
