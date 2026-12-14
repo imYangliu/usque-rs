@@ -33,10 +33,10 @@ Build from the repository root with Rust 1.88 or newer, CMake 3.22 or newer, a C
 | Cargo flags after `cargo build --locked --release` | Commands included |
 | --- | --- |
 | `--no-default-features` | `nativetun` on Linux, `doctor`, `export`, `version` |
-| Default | Above plus `register`, `enroll`, `l4-socks`, `l4-http-proxy` |
+| Default | Above plus `register`, `enroll`, `account`, `l4-socks`, `l4-http-proxy` |
 | `--features netstack` or `--all-features` | Above plus `socks`, `http-proxy` and `doctor --probe` |
 
-For a gateway with pre-provisioned credentials, `--no-default-features --features netstack` includes all proxy modes without registration. The IP proxies and L4 proxies work without kernel TUN support. Use `usque-rs <command> --help` to inspect the selected build.
+For a gateway with pre-provisioned credentials, `--no-default-features --features netstack` includes all proxy modes without registration or account management. The IP proxies and L4 proxies work without kernel TUN support. Use `usque-rs <command> --help` to inspect the selected build.
 
 ## Choose a data path
 
@@ -76,9 +76,23 @@ Choose `socks` when an application needs UDP or tunnel-side DNS. Choose `l4-sock
 
 Diagnostics accept `--json`, emit a single result on stdout and exit nonzero on failure. Logs go to stderr. Offline success only validates the local file. A live handshake verifies the enrollment pin. Only the optional probe tests the data path.
 
-Registration requires agreement to [Cloudflare's terms](https://www.cloudflare.com/application/terms/). Use `--accept-tos` only if you already accept them. For an access assertion, prefer `--jwt-file FILE`. `register` and `enroll --regen-key` default to `--key-type secp256r1`. P-384 is available as `secp384r1` for compatible clients. Input keys may be unencrypted SEC1 or PKCS#8 DER encoded as base64. Unknown Go fields, including optional HTTP/2 endpoints, survive a refresh.
+Registration requires agreement to [Cloudflare's terms](https://www.cloudflare.com/application/terms/). Use `--accept-tos` only if you already accept them. For an access assertion, prefer `--jwt-file FILE`. `register` and `enroll --regen-key` default to `--key-type secp256r1`. P-384 is available as `secp384r1` for compatible clients. Input keys may be unencrypted SEC1 or PKCS#8 DER encoded as base64. A refresh preserves unknown Go fields and any configured HTTP/2 endpoints.
 
 Before changing a remote key, the client saves `CONFIG.pending` next to the configuration. If a PATCH fails or saving the result fails, keep both files. Retry with the same `-c CONFIG` and `enroll --resume`, repeating `-n NAME` if necessary. When registration was interrupted before the service supplied an ID and token, the pending file alone cannot recover that account. Inspect it privately before deciding whether to move it aside.
+
+### Manage a WARP account
+
+The `registration` feature (enabled by default) includes these commands. They use the device ID and access token from `-c PATH`. Keep account output private. Both text and JSON can include the full license key.
+
+| Command | Effect |
+| --- | --- |
+| `usque-rs account info [--json]` | Show the current account, including WARP+ quota or managed organization when available. JSON output is one object. |
+| `usque-rs account devices [--json]` | List bound devices and their activation status. JSON output is one array. |
+| `usque-rs account set --license-file FILE` | Bind a WARP+ license from a private file and save it locally. |
+| `usque-rs account set <LICENSE-KEY>` | Bind the key directly. This Go-compatible form can expose it in shell history and process listings. |
+| `usque-rs account reset` | Unbind this device and remove the saved license from the configuration. |
+
+Supply exactly one key source. Prefer a file containing one non-empty line of up to 255 bytes. Keys cannot contain whitespace or control characters. Both `set` and `reset` atomically replace the local configuration after the API succeeds. If the command reports a local save failure after remote success, check `account info` and the local file before retrying.
 
 ## Transport controls
 
@@ -90,7 +104,7 @@ Before changing a remote key, the client saves `CONFIG.pending` next to the conf
 - `-k 30s` controls keepalive, zero disables it. The default idle timeout is 90 seconds. Durations accept integer seconds or units such as `500ms`. IP tunnels preserve the first packet during connection setup, retry with bounded backoff and expire stale traffic. `--always-reconnect` starts immediately and retries while idle. `--stats-period 0` disables periodic counters.
 - Optional `--on-connect` and `--on-disconnect` executables receive [connection context](SETUP_NOTES.md#hooks) in a restricted environment. TUN and userspace IP modes run hooks per session. L4 runs hooks per selected stream.
 
-This branch targets HTTP/3. Go's HTTP/2 transport, account management, port forwarding and Windows native TUN remain outside this implementation. For behavior and performance checks see [validation](docs/validation.md).
+This branch uses HTTP/3. It reads and preserves Go v5's `endpoint_h2_v4` and `endpoint_h2_v6`, omitting empty values on save. The HTTP/2 endpoint helper defaults IPv4 to `162.159.198.2` and requires an explicit IPv6 address. HTTP/2 transport, port forwarding and Windows native TUN remain unimplemented. For behavior and performance checks see [validation](docs/validation.md).
 
 ## Project status
 

@@ -33,10 +33,10 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 | `cargo build --locked --release` 后的参数 | 包含的子命令 |
 | --- | --- |
 | `--no-default-features` | Linux 下的 `nativetun`、`doctor`、`export`、`version` |
-| 默认（不加参数） | 以上全部，外加 `register`、`enroll`、`l4-socks`、`l4-http-proxy` |
+| 默认（不加参数） | 以上全部，外加 `register`、`enroll`、`account`、`l4-socks`、`l4-http-proxy` |
 | `--features netstack` 或 `--all-features` | 以上全部，外加 `socks`、`http-proxy` 与 `doctor --probe` |
 
-对于已预先配置好凭据的网关设备，可使用 `--no-default-features --features netstack`，包含全部代理模式但剔除注册功能。用户态 IP 代理和 L4 代理均不依赖内核 TUN 支持。运行 `usque-rs <command> --help` 可查看当前构建支持的选项。
+对于已预先配置好凭据的网关设备，可使用 `--no-default-features --features netstack`，包含全部代理模式，不含注册和账号管理功能。用户态 IP 代理和 L4 代理均不依赖内核 TUN 支持。运行 `usque-rs <command> --help` 可查看当前构建支持的选项。
 
 ## 选择数据路径
 
@@ -76,9 +76,23 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 
 诊断命令支持 `--json`，会在 stdout 输出单条 JSON 结果并在失败时以非零状态码退出，日志输出到 stderr。离线检查仅验证本地文件；在线握手会验证服务器 Pin；只有启用 `--probe` 才会真正测试数据通路。
 
-注册前须同意 [Cloudflare 服务条款](https://www.cloudflare.com/application/terms/)，仅在已阅读同意后使用 `--accept-tos`。如需传入 Access JWT 断言，建议优先使用 `--jwt-file FILE`。`register` 与 `enroll --regen-key` 默认使用 `--key-type secp256r1`，也支持 `secp384r1`（P-384）。输入私钥兼容未加密的 base64 编码 SEC1 或 PKCS#8 DER 格式；配置文件中的未知 Go 字段（含可选 HTTP/2 端点）在刷新后会被完整保留。
+注册前须同意 [Cloudflare 服务条款](https://www.cloudflare.com/application/terms/)，仅在已阅读同意后使用 `--accept-tos`。如需传入 Access JWT 断言，建议优先使用 `--jwt-file FILE`。`register` 与 `enroll --regen-key` 默认使用 `--key-type secp256r1`，也支持 `secp384r1`（P-384）。输入私钥兼容未加密的 base64 编码 SEC1 或 PKCS#8 DER 格式。刷新时会保留未知的 Go 字段和已配置的 HTTP/2 端点。
 
 在修改远端密钥前，客户端会在配置文件旁保存 `CONFIG.pending`。若 PATCH 请求或本地写盘失败，请同时保留两个文件，并用相同的 `-c CONFIG` 运行 `enroll --resume`（如有需要可重复传入 `-n NAME`）。若注册在服务端返回 ID 和 token 之前就已中断，仅凭 `.pending` 文件无法恢复该账号，请在私密环境下检查后再决定是否移走。
+
+### 管理 WARP 账号
+
+以下命令需要默认启用的 `registration` 功能，使用 `-c PATH` 指定的设备 ID 和访问令牌。文本和 JSON 输出都可能包含完整的许可证密钥，请勿公开分享。
+
+| 命令 | 作用 |
+| --- | --- |
+| `usque-rs account info [--json]` | 查看当前账号。根据账号类型显示 WARP+ 配额或所属组织等信息。加上 `--json` 输出单个对象。 |
+| `usque-rs account devices [--json]` | 列出已绑定的设备和激活状态。加上 `--json` 输出一个数组。 |
+| `usque-rs account set --license-file FILE` | 从私密文件读取 WARP+ 许可证密钥，绑定当前设备并保存到本地配置。 |
+| `usque-rs account set <LICENSE-KEY>` | 直接传入密钥，兼容 Go 版。密钥可能出现在命令历史和进程列表中。 |
+| `usque-rs account reset` | 解绑当前设备，并从本地配置中移除许可证密钥。 |
+
+两种密钥来源只能选一种。建议使用文件，文件中只写一行非空密钥，密钥最长 255 字节。密钥不能包含空白字符或控制字符。`set` 和 `reset` 都会在远端操作成功后原子替换本地配置。若提示远端已更新但本地保存失败，请先用 `account info` 核对远端状态，再检查本地文件，避免直接重试。
 
 ## 传输控制参数
 
@@ -90,7 +104,7 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cd
 - `-k 30s` 控制 keepalive 周期（设为 0 禁用），默认空闲超时 90 秒；时长参数支持纯秒数或带单位写法（如 `500ms`）。IP 隧道会在建连期间暂存首个触发数据包、以有界指数退避重连，并自动淘汰过期流量。`--always-reconnect` 启动即建连并在空闲时持续重连；`--stats-period 0` 关闭周期统计日志。
 - 可选的 `--on-connect` 和 `--on-disconnect` 可执行文件会在受限环境变量中接收[连接上下文](SETUP_NOTES.md#hooks)。TUN 与用户态 IP 模式按会话触发 Hook，L4 模式按选中的连接流触发。
 
-本分支专注于 HTTP/3 传输；Go 版本的 HTTP/2 传输、账号管理、端口转发与 Windows 原生 TUN 不在实现范围内。行为验证与性能基准方法请参见 [docs/validation.md](docs/validation.md)。
+当前使用 HTTP/3 传输。客户端会读取并保留 Go v5 的 `endpoint_h2_v4` 和 `endpoint_h2_v6`，保存时省略空值。HTTP/2 端点解析函数默认使用 IPv4 地址 `162.159.198.2`，IPv6 地址须显式配置。HTTP/2 传输、端口转发和 Windows 原生 TUN 尚未实现。行为验证与性能基准方法请参见 [docs/validation.md](docs/validation.md)。
 
 ## 项目状态
 

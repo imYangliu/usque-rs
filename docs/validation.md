@@ -13,7 +13,9 @@ cargo test --locked --all-features
 cargo +1.88.0 check --locked --all-features --all-targets
 ```
 
-The test suite covers SEC1 and PKCS#8 keys, atomic exports, interrupted enrollment, pin mismatch, strict hybrid key exchange, missing HTTP/3 DATAGRAM support, packet bounds, stream cancellation, proxy authentication, dual-stack selection, DNS and UDP associations. A local HTTP fixture checks request bodies and recovery after failed updates. It cannot establish that a remote registration API will accept a request.
+The test suite covers SEC1 and PKCS#8 keys, atomic exports, interrupted enrollment, pin mismatch, strict hybrid key exchange, missing HTTP/3 DATAGRAM support, packet bounds, stream cancellation, proxy authentication, dual-stack selection, DNS and UDP associations. A local HTTP fixture checks request bodies and recovery after failed updates.
+
+Run `cargo test --locked account` to check consumer and managed responses, device lists, authenticated license changes, redirect rejection, error redaction, local persistence and CLI input handling. The fixture uses loopback and cannot confirm whether the live API will accept a request. Run `cargo test --locked h2_endpoint` for address selection and validation. The `export_converts` test checks that both configured HTTP/2 addresses survive export to `go.json`. These checks exercise configuration only. They open no HTTP/2 tunnel.
 
 ## Resource pressure and transport behavior
 
