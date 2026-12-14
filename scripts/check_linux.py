@@ -34,7 +34,7 @@ def compile_tests(release):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="build optimized test binaries")
-    parser.add_argument("--client", type=Path, help="test an existing usque-rs or Go v5 executable")
+    parser.add_argument("--client", type=Path, help="use an existing usque-rs or Go v5 executable for the echo test")
     parser.add_argument("--prebuilt", type=Path, help="directory with bin, lib and tunnel_mtu executables")
     parser.add_argument("--rounds", type=int, default=4, help="16 UDP echoes per round, 1–8192")
     args = parser.parse_args()
@@ -48,26 +48,26 @@ def main():
         files = {name: args.prebuilt / name for name in ("bin", "lib", "tunnel_mtu")}
     else:
         files = compile_tests(args.release)
-    if args.client:
-        files["bin"] = args.client
-    for key in ("lib", "bin", "tunnel_mtu"):
-        if key not in files or not files[key].is_file() or not os.access(files[key], os.X_OK):
+    files["echo"] = args.client or files.get("bin")
+    for key in ("lib", "bin", "tunnel_mtu", "echo"):
+        if not files.get(key) or not files[key].is_file() or not os.access(files[key], os.X_OK):
             parser.error(f"missing executable for {key}")
         files[key] = str(files[key].resolve())
-    targets = {"tunnel_mtu": "linux_tun_boundaries",
-               "lib": "tunnel::offline::linux_offline_echo"}
-    for key, name in targets.items():
+    targets = [
+        ("tunnel_mtu", "linux_tun_boundaries", None),
+        ("lib", "tunnel::offline::linux_native_link", files["bin"]),
+        ("lib", "tunnel::offline::linux_offline_echo", files["echo"]),
+    ]
+    prefix = [] if os.geteuid() == 0 else ["sudo"]
+    prefix += ["unshare", "--net", "--"]
+    for key, name, binary in targets:
         listing = subprocess.check_output([files[key], "--ignored", "--list"], text=True)
         if f"{name}: test" not in listing.splitlines():
             parser.error(f"missing test {name}")
-    prefix = [] if os.geteuid() == 0 else ["sudo"]
-    prefix += ["unshare", "--net", "--"]
-    subprocess.run(prefix + [files["tunnel_mtu"], "--ignored", "--exact",
-                             targets["tunnel_mtu"]], check=True)
-    subprocess.run(prefix + ["env", f"USQUE_TEST_BIN={files['bin']}",
-                             f"USQUE_BENCH_ROUNDS={args.rounds}", files["lib"],
-                             "--ignored", "--exact", targets["lib"],
-                             "--nocapture"], check=True)
+        env = [] if not binary else ["env", f"USQUE_TEST_BIN={binary}",
+                                     f"USQUE_BENCH_ROUNDS={args.rounds}"]
+        subprocess.run(prefix + env + [files[key], "--ignored", "--exact", name, "--nocapture"],
+                       check=True)
 
 
 if __name__ == "__main__":

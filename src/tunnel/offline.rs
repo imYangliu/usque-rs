@@ -78,40 +78,103 @@ async fn echo(socket: &UdpSocket, size: usize, rounds: usize) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires USQUE_TEST_BIN and a fresh Linux network namespace with TUN"]
-async fn linux_offline_echo() -> Result<()> {
-    isolated().await?;
-    let rounds = std::env::var("USQUE_BENCH_ROUNDS").map_or(Ok(4), |s| s.parse::<usize>())?;
-    ensure!((1..=8192).contains(&rounds), "rounds must be 1..8192");
+async fn client(extra: &[&str]) -> Result<(Peer, tokio::process::Child, tempfile::TempDir)> {
     let bin = std::env::var_os("USQUE_TEST_BIN").context("supply an absolute USQUE_TEST_BIN")?;
     ensure!(
         std::path::Path::new(&bin).is_absolute(),
         "expected absolute binary path"
     );
-    let mut peer = Peer::start(true, true).await?;
+    let peer = Peer::start(true, true).await?;
     let tmp = tempfile::tempdir()?;
     let cfg = tmp.path().join("synthetic.json");
     peer.config
         .save_new(cfg.to_str().context("invalid test path")?)?;
-    let mut child = Command::new(bin)
+    let child = Command::new(bin)
         .current_dir(tmp.path())
         .kill_on_drop(true)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .arg("-c")
         .arg(&cfg)
-        .args([
-            "nativetun",
-            "-I",
-            "-n",
-            "uqtest",
-            "--always-reconnect",
-            "-P",
-        ])
+        .args(["nativetun", "-n", "uqtest", "--always-reconnect"])
+        .args(extra)
+        .arg("-P")
         .arg(peer.options.endpoint.port().to_string())
         .stdin(Stdio::null())
         .spawn()?;
+    Ok((peer, child, tmp))
+}
+
+#[tokio::test]
+#[ignore = "requires the Rust binary and a fresh Linux network namespace with TUN"]
+async fn linux_native_link() -> Result<()> {
+    isolated().await?;
+    for (args, mtu, ipv4, ipv6, persist) in [
+        (&[][..], 1280, true, true, false),
+        (&["-S", "-m", "576"], 576, true, false, false),
+        (&["-F", "--persist"], 1280, false, true, true),
+    ] {
+        let (mut peer, mut child, _tmp) = client(args).await?;
+        // A CONNECT-IP request implies the netlink setup has finished.
+        timeout(Duration::from_secs(8), peer.requests.recv())
+            .await?
+            .context("missing CONNECT-IP")?;
+        let links: Vec<serde_json::Value> =
+            serde_json::from_slice(&ip(&["-j", "addr", "show", "dev", "uqtest"]).await?)?;
+        let link = links.first().context("missing uqtest")?;
+        ensure!(link["mtu"] == mtu, "wrong link MTU");
+        ensure!(
+            link["flags"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|f| f == "UP")),
+            "link down"
+        );
+        let addrs = link["addr_info"].as_array().context("missing addr_info")?;
+        let has = |ip: &str, prefix: u8| {
+            addrs
+                .iter()
+                .any(|a| a["local"] == ip && a["prefixlen"] == prefix)
+        };
+        ensure!(has("192.0.2.17", 32) == ipv4, "wrong v4 assignment");
+        ensure!(has("2001:db8::17", 128) == ipv6, "wrong v6 assignment");
+        for family in ["-4", "-6"] {
+            ensure!(
+                ip(&[family, "route", "show", "default"]).await?.is_empty(),
+                "unexpected default route"
+            );
+        }
+        let pid = child.id().context("client exited")?;
+        ensure!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status()
+                .await?
+                .success(),
+            "SIGTERM failed"
+        );
+        ensure!(
+            timeout(Duration::from_secs(5), child.wait())
+                .await??
+                .success(),
+            "unclean exit"
+        );
+        let exists = fs::read_to_string("/proc/net/dev")?.contains("uqtest:");
+        ensure!(exists == persist, "wrong persistence after SIGTERM");
+        if persist {
+            ip(&["link", "del", "dev", "uqtest"]).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires USQUE_TEST_BIN and a fresh Linux network namespace with TUN"]
+async fn linux_offline_echo() -> Result<()> {
+    isolated().await?;
+    let rounds = std::env::var("USQUE_BENCH_ROUNDS").map_or(Ok(4), |s| s.parse::<usize>())?;
+    ensure!((1..=8192).contains(&rounds), "rounds must be 1..8192");
+    let (mut peer, mut child, _tmp) = client(&["-I"]).await?;
     timeout(Duration::from_secs(8), async {
         while !fs::read_to_string("/proc/net/dev")?.contains("uqtest:") {
             ensure!(
