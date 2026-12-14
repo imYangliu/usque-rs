@@ -57,9 +57,15 @@ rustix = { version = "1", features = ["process", "time", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-tun = { version = "0.7", features = ["async"] }
 futures = "0.3"
 rtnetlink = "0.14"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+tun = { version = "0.7", features = ["async"] }
+
+# Upstream assigns fallback IPv4 addresses even when none was requested.
+[patch.crates-io]
+tun = { path = "vendor/tun" }
 
 [profile.release]
 opt-level = 3
