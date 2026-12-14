@@ -266,3 +266,69 @@ fn interrupted_registration_has_an_explicit_local_recovery_path() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("terms not accepted"));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[cfg(all(unix, feature = "l4"))]
+#[tokio::test]
+async fn listener_recovers_after_the_child_reaches_its_fd_limit() -> anyhow::Result<()> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::{sleep, timeout},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("synthetic.json");
+    std::fs::write(&config, fixture().to_string())?;
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    // Only the isolated child has a low soft limit. No target dial or DNS lookup.
+    let mut child = tokio::process::Command::new("sh")
+        .args(["-c", r#"ulimit -n 24 && exec "$@""#, "test"])
+        .arg(cli().get_program())
+        .arg("-c")
+        .arg(config)
+        .args(["l4-socks", "--local-dns=false", "-p"])
+        .arg(addr.port().to_string())
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .spawn()?;
+    let greet = || async {
+        let mut client = TcpStream::connect(addr).await?;
+        client.write_all(&[5, 1, 0]).await?;
+        let mut reply = [0; 2];
+        client.read_exact(&mut reply).await?;
+        assert_eq!(reply, [5, 0]);
+        anyhow::Ok(client)
+    };
+    let mut first = timeout(Duration::from_secs(5), async {
+        loop {
+            assert!(child.try_wait()?.is_none());
+            if let Ok(s) = greet().await {
+                return anyhow::Ok(s);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let mut held = Vec::new();
+    for _ in 0..24 {
+        match timeout(Duration::from_millis(200), greet()).await {
+            Ok(Ok(s)) => held.push(s),
+            _ => break,
+        }
+    }
+    assert!(!held.is_empty() && held.len() < 24);
+    assert!(
+        child.try_wait()?.is_none(),
+        "accept error stopped the listener"
+    );
+    // An already accepted client must remain usable during resource pressure.
+    first.write_all(&[5, 2, 0, 1]).await?;
+    let mut reply = [0; 10];
+    timeout(Duration::from_secs(1), first.read_exact(&mut reply)).await??;
+    assert_eq!(&reply[..2], &[5, 7]);
+    drop(held);
+    let _new = timeout(Duration::from_secs(2), greet()).await??;
+    child.kill().await?;
+    Ok(())
+}

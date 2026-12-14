@@ -1,4 +1,5 @@
 //! SOCKS5 and HTTP/1 listeners for direct HTTP/3 streams and userspace IP.
+mod accept;
 mod backend;
 pub use backend::Backend;
 use backend::Stream;
@@ -225,6 +226,10 @@ pub async fn serve(
         events,
         cfg: cfg.clone(),
     };
+    let mut gate = accept::Gate::new(
+        cfg.max_connections,
+        matches!(cfg.mode, Mode::Socks) && dialer.client.supports_udp(),
+    );
     let forward = http::forwarder(dialer.clone());
     let mut tasks = JoinSet::new();
     tokio::pin!(stop);
@@ -238,9 +243,8 @@ pub async fn serve(
                     _=>{}
                 }
             }
-            accepted=listener.accept(),if tasks.len()<cfg.max_connections=>{
-                let (socket,_)=accepted?;
-                socket.set_nodelay(true)?;
+            accepted=gate.accept(&listener),if tasks.len()<cfg.max_connections=>{
+                let socket=accepted?;
                 let dialer = dialer.clone();
                 let forward=forward.clone();
                 tasks.spawn(async move {
