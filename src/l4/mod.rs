@@ -90,6 +90,7 @@ async fn driver(tls: TlsMaterial, opts: Options, mut requests: mpsc::Receiver<Re
         // the request queue waiting for a long-running stream to finish.
         while draining.try_join_next().is_some() {}
         if draining.len() > MAX_DRAINING {
+            log::debug!("L4 dial refused while all HTTP/3 sessions are draining");
             let _ = first.reply.send(Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "all HTTP/3 sessions are draining",

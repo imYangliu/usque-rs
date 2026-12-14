@@ -292,3 +292,42 @@ printf '%s %s %s\n' "$USQUE_EVENT" "$USQUE_MODE" "$USQUE_TARGET" >> "$0.log"
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn exhausted_l4_capacity_is_visible_to_both_http_request_types() -> anyhow::Result<()> {
+    let peer = Peer::start(true, false).await?;
+    let client = Client::new(peer.tls.clone(), peer.options.clone())?;
+    let mut held = Vec::new();
+    for _ in 0..5 {
+        let mut stream = client.connect("192.0.2.2:4321".parse()?).await?;
+        stream.write_all(b"first").await?;
+        let mut response = [0; 5];
+        stream.read_exact(&mut response).await?;
+        held.push(stream);
+    }
+    let bind = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = bind.local_addr()?;
+    let task = tokio::spawn(serve(
+        bind,
+        client,
+        Settings {
+            mode: Mode::Http,
+            ..Settings::default()
+        },
+        std::future::pending(),
+    ));
+    for request in [
+        "CONNECT 192.0.2.10:443 HTTP/1.1\r\nHost: 192.0.2.10:443\r\n\r\n",
+        "GET http://192.0.2.10/ HTTP/1.1\r\nHost: 192.0.2.10\r\n\r\n",
+    ] {
+        let mut socket = TcpStream::connect(addr).await?;
+        socket.write_all(request.as_bytes()).await?;
+        assert_eq!(
+            timeout(Duration::from_millis(500), status(&mut socket)).await??,
+            503
+        );
+    }
+    assert_eq!(peer.requests.len(), held.len());
+    task.abort();
+    Ok(())
+}

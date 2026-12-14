@@ -170,7 +170,7 @@ impl Dialer {
                 return self.client.connect(*addr).await;
             }
             let mut err=io::Error::from(io::ErrorKind::NotFound);
-            let mut pending=JoinSet::new();
+            let mut pending = JoinSet::<io::Result<Stream>>::new();
             let mut addresses=addresses.into_iter();
             let mut stagger=Duration::ZERO;
             loop {
@@ -180,6 +180,8 @@ impl Dialer {
                     Some(result) = pending.join_next(), if !pending.is_empty() => {
                         match result.map_err(io::Error::other)? {
                             Ok(stream) => return Ok(stream),
+                            // All destinations share the same L4 driver.
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
                             Err(e) => err = e,
                         }
                         stagger = Duration::ZERO;

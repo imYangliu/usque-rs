@@ -132,6 +132,22 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
+// Hyper wraps connector errors for plain requests. Both request paths
+// must preserve the distinction between a busy driver and a failed dial.
+fn gateway_status(mut error: &(dyn std::error::Error + 'static)) -> StatusCode {
+    loop {
+        if let Some(e) = error.downcast_ref::<io::Error>() {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+        }
+        let Some(source) = error.source() else {
+            return StatusCode::BAD_GATEWAY;
+        };
+        error = source;
+    }
+}
+
 fn empty(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(
         Empty::new()
@@ -171,8 +187,9 @@ async fn request(
         let Ok((host, port)) = target(authority, 443) else {
             return empty(StatusCode::BAD_REQUEST);
         };
-        let Ok(stream) = dialer.connect(host, port).await else {
-            return empty(StatusCode::BAD_GATEWAY);
+        let stream = match dialer.connect(host, port).await {
+            Ok(stream) => stream,
+            Err(error) => return empty(gateway_status(&error)),
         };
         let on_upgrade = hyper::upgrade::on(&mut req);
         if upgrade.try_send((on_upgrade, stream)).is_err() {
@@ -193,7 +210,7 @@ async fn request(
             strip_hop_headers(response.headers_mut());
             response.map(BodyExt::boxed_unsync)
         }
-        Ok(Err(_)) => empty(StatusCode::BAD_GATEWAY),
+        Ok(Err(error)) => empty(gateway_status(&error)),
         Err(_) => empty(StatusCode::GATEWAY_TIMEOUT),
     }
 }
