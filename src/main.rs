@@ -27,11 +27,9 @@
 
 #[cfg(feature = "registration")]
 mod account_cli;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tun_device;
 
-#[cfg(target_os = "linux")]
-use anyhow::Context;
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
@@ -111,7 +109,7 @@ enum Commands {
     },
     /// Check credentials locally or open and verify a CONNECT-IP session.
     Doctor(DoctorArgs),
-    /// Create a Linux TUN interface without changing host routes.
+    /// Create a native TUN interface (Linux, macOS, Windows) without changing host routes.
     #[command(name = "nativetun")]
     NativeTun(TunArgs),
     #[cfg(feature = "l4")]
@@ -225,12 +223,18 @@ struct TunArgs {
     #[arg(short,long,default_value_t=1280,value_parser=clap::value_parser!(u16).range(68..))]
     mtu: u16,
     /// Leave link state, addresses and MTU to the operator.
-    #[arg(short = 'I', long)]
+    #[arg(short = 'I', long, visible_alias = "no-auto-config")]
     no_iproute2: bool,
+    /// Interface name (macOS: utun or utunN, Windows default: usque).
     #[arg(short = 'n', long)]
     interface_name: Option<String>,
+    /// Keep the interface after exit (Linux only).
     #[arg(long)]
     persist: bool,
+    /// Path to a trusted wintun.dll (defaults to the executable directory or PATH).
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "PATH")]
+    wintun_dll: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -261,7 +265,12 @@ struct HookArgs {
     on_disconnect: Option<std::path::PathBuf>,
 }
 
-#[cfg(any(target_os = "linux", feature = "l4"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    feature = "l4"
+))]
 impl HookArgs {
     fn build(
         self,
@@ -293,7 +302,12 @@ impl HookArgs {
     }
 }
 
-#[cfg(any(target_os = "linux", feature = "netstack"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    feature = "netstack"
+))]
 impl TunnelArgs {
     fn policy(
         self,
@@ -499,26 +513,15 @@ async fn main() -> Result<()> {
         Commands::HttpProxy(args) => {
             proxy_cli::run_ip_proxy(&Config::load(path)?, args, Mode::Http, cli.require_pq).await?;
         }
-        Commands::NativeTun(args) => {
-            let cfg = Config::load(path)?;
-            let opts = args.net.options(&cfg, IP_SNI, cli.require_pq)?;
-            let v4 = !args.tunnel.no_tunnel_ipv4;
-            let v6 = !args.tunnel.no_tunnel_ipv6;
-            let link = IpLink::native(usize::from(args.mtu), v4, v6)?;
-            cfg.validate_addresses(v4, v6)?;
-            #[cfg(target_os = "linux")]
-            run_tun(&cfg, opts, args, link).await?;
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (opts, link);
-                anyhow::bail!("nativetun requires Linux");
-            }
-        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        Commands::NativeTun(args) => tun_device::run(path, args, cli.require_pq).await?,
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        Commands::NativeTun(_) => anyhow::bail!("nativetun requires Linux, macOS or Windows"),
     }
     Ok(())
 }
 
-#[cfg(all(unix, any(feature = "l4", target_os = "linux")))]
+#[cfg(all(unix, any(feature = "l4", target_os = "linux", target_os = "macos")))]
 async fn shutdown() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("register SIGTERM");
@@ -527,31 +530,7 @@ async fn shutdown() {
         _=tokio::signal::ctrl_c()=>{},
     }
 }
-#[cfg(all(not(unix), feature = "l4"))]
+#[cfg(all(not(unix), any(feature = "l4", target_os = "windows")))]
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
-}
-
-#[cfg(target_os = "linux")]
-async fn run_tun(cfg: &Config, opts: Options, args: TunArgs, link: IpLink) -> Result<()> {
-    use tun::AbstractDevice;
-    use usque_rs::tunnel;
-    let tls = tls::prepare_tls_material(cfg)?;
-    let settings = tun_device::TunConfig {
-        mtu: u32::from(args.mtu),
-        name: args.interface_name,
-        ipv4: (!args.tunnel.no_tunnel_ipv4).then(|| cfg.ipv4.clone()),
-        ipv6: (!args.tunnel.no_tunnel_ipv6).then(|| cfg.ipv6.clone()),
-    };
-    let mut dev = tun_device::create_tun(&settings)?;
-    let interface = dev.tun_name().context("get TUN name")?;
-    if !args.no_iproute2 {
-        tun_device::configure_tun(&settings, &dev).await?;
-    }
-    if args.persist {
-        dev.persist()?;
-    }
-    let mut device = tun::AsyncDevice::new(dev)?;
-    let policy = args.tunnel.policy(link, cfg, "nativetun", interface);
-    tunnel::maintain(&mut device, &tls, &opts, &policy, shutdown()).await
 }

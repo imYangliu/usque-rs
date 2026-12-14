@@ -499,3 +499,33 @@ fn http2_modes_require_an_explicit_ipv6_endpoint() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn native_tun_rejects_persistence_before_loading_config() {
+    let result = cli()
+        .args(["-c", "/nonexistent-usque-file", "nativetun", "--persist"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("--persist is supported only on Linux")
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn missing_explicit_wintun_dll_does_not_fall_back_to_path() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("device.json");
+    std::fs::write(&path, fixture().to_string())?;
+    let result = cli()
+        .arg("-c")
+        .arg(path)
+        .args(["nativetun", "-I", "--wintun-dll"])
+        .arg(dir.path().join("missing.dll"))
+        .output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing --wintun-dll file"));
+    Ok(())
+}
