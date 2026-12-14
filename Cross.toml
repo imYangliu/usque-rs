@@ -1,5 +1,5 @@
 [build.env]
-passthrough = ["CARGO_TERM_COLOR", "RUST_BACKTRACE", "CARGO_PROFILE_RELEASE_PANIC", "CXXFLAGS"]
+passthrough = ["CARGO_TERM_COLOR", "RUST_BACKTRACE", "CARGO_PROFILE_RELEASE_PANIC", "CXXFLAGS", "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS"]
 
 [build]
 # BoringSSL needs CMake >= 3.22 on the build host. Cross can provide a
@@ -14,6 +14,12 @@ pre-build = [
         tar -xzf /tmp/cmake.tar.gz -C /usr/local --strip-components=1 && \
         rm /tmp/cmake.tar.gz; fi""",
     "cmake --version",
+    # The nightly musl std build requests a static libunwind. This GCC
+    # sysroot provides the unwinder under its libgcc_eh archive name.
+    """if command -v mipsel-linux-muslsf-gcc >/dev/null; then \
+        eh="$(mipsel-linux-muslsf-gcc -print-file-name=libgcc_eh.a)" && \
+        test -f "$eh" && \
+        ln -s "$eh" "$(dirname "$eh")/libunwind.a"; fi""",
 ]
 
 # Stable Rust has no prebuilt standard library for this target.

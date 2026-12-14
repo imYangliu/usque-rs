@@ -98,6 +98,10 @@ jobs:
           # GCC 9 in the cross images can ICE while tracking debug locations
           # in BoringSSL's Keccak code. Release binaries strip debug info.
           CXXFLAGS: -fno-var-tracking -fno-var-tracking-assignments
+          # Tier 3 MIPSel has no bundled musl CRT. Use the cross GCC
+          # startup objects and link statically for standalone routers.
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS: >-
+            -C target-feature=+crt-static -C link-self-contained=no -C relocation-model=static
           CARGO_PROFILE_RELEASE_PANIC: ${{ matrix.panic_strategy || 'abort' }}
         run: cross build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
 
