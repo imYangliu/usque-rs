@@ -7,7 +7,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{fence, AtomicBool, Ordering},
+        Arc,
+    },
     task::{ready, Context, Poll},
 };
 use tokio::{
@@ -23,6 +26,7 @@ pub struct Stream {
     wake: Arc<Ready>,
     id: u64,
     reads: mpsc::Receiver<Bytes>,
+    stalled: Arc<AtomicBool>,
     writes: PollSender<Bytes>,
     pending: Bytes,
     eof: bool,
@@ -31,6 +35,7 @@ pub struct Stream {
 
 pub(super) struct Pump {
     reads: mpsc::Sender<Bytes>,
+    stalled: Arc<AtomicBool>,
     writes: mpsc::Receiver<Bytes>,
     pending: Option<Bytes>,
     pub readable: bool,
@@ -43,7 +48,9 @@ pub(super) fn pair(wake: Arc<Ready>, id: u64) -> (Stream, Pump) {
     let (up, writes) = mpsc::channel(DEPTH);
     let (reads, down) = mpsc::channel(DEPTH);
     let (sent, fin) = oneshot::channel();
+    let stalled = Arc::new(AtomicBool::new(false));
     let stream = Stream {
+        stalled: stalled.clone(),
         wake,
         id,
         reads: down,
@@ -53,6 +60,7 @@ pub(super) fn pair(wake: Arc<Ready>, id: u64) -> (Stream, Pump) {
         fin: Some(fin),
     };
     let pump = Pump {
+        stalled,
         reads,
         writes,
         pending: None,
@@ -79,7 +87,11 @@ impl AsyncRead for Stream {
         }
         if self.pending.is_empty() {
             self.pending = ready!(self.reads.poll_recv(cx)).ok_or_else(reset)?;
-            self.wake.mark(self.id);
+            // Pair with drive: publish the freed permit before checking stalled.
+            fence(Ordering::SeqCst);
+            if self.stalled.swap(false, Ordering::AcqRel) {
+                self.wake.mark(self.id);
+            }
             self.eof = self.pending.is_empty();
         }
         let n = buf.remaining().min(self.pending.len());
@@ -156,8 +168,20 @@ impl Pump {
     pub fn drive(&mut self, session: &mut Session, id: u64, wake: &Ready) -> h3::Result<()> {
         let conn = &mut session.wire.conn;
         while self.readable || (self.finished && !self.eof) {
-            let Ok(place) = self.reads.try_reserve() else {
-                break;
+            let place = match self.reads.try_reserve() {
+                Ok(place) => place,
+                Err(mpsc::error::TrySendError::Closed(())) => break,
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    // The paired fences prevent both threads from missing
+                    // each other's store (stalled flag vs. channel capacity).
+                    self.stalled.store(true, Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    let Ok(place) = self.reads.try_reserve() else {
+                        break;
+                    };
+                    self.stalled.store(false, Ordering::Release);
+                    place
+                }
             };
             if !self.readable {
                 place.send(Bytes::new());
@@ -166,7 +190,13 @@ impl Pump {
             }
             let mut buf = BytesMut::with_capacity(CHUNK).limit(CHUNK);
             match session.h3.recv_body_buf(conn, id, &mut buf) {
-                Ok(0) | Err(h3::Error::Done) => self.readable = false,
+                Ok(0) | Err(h3::Error::Done) => {
+                    self.readable = false;
+                    // Draining the body can queue Finished without further I/O.
+                    if !self.finished && conn.stream_finished(id) {
+                        wake.mark(id);
+                    }
+                }
                 Ok(_) => {
                     place.send(buf.into_inner().freeze());
                 }
@@ -211,5 +241,41 @@ impl Pump {
             wake.mark(id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn partial_reads_only_wake_a_stalled_driver() {
+        let ready = Arc::new(Ready::default());
+        let (mut stream, pump) = pair(ready.clone(), 12);
+        pump.reads.try_send((&b"abcdef"[..]).into()).unwrap();
+        let mut part = [0; 3];
+        let mut ids = Vec::new();
+        stream.read_exact(&mut part).await.unwrap();
+        assert_eq!(&part, b"abc");
+        ready.collect(&mut ids);
+        assert!(ids.is_empty());
+        stream.read_exact(&mut part).await.unwrap();
+        assert_eq!(&part, b"def");
+        ready.collect(&mut ids);
+        assert!(ids.is_empty());
+
+        pump.stalled.store(true, Ordering::Release);
+        for (data, expected) in [(b"ghi", &[12][..]), (b"jkl", &[][..])] {
+            pump.reads.try_send(data.as_slice().into()).unwrap();
+            stream.read_exact(&mut part).await.unwrap();
+            assert_eq!(&part, data);
+            ready.collect(&mut ids);
+            assert_eq!(ids, expected);
+            ids.clear();
+        }
+        drop(stream);
+        ready.collect(&mut ids);
+        assert_eq!(ids, [12]);
     }
 }
