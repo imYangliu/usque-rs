@@ -62,6 +62,16 @@ async fn trace(stack: &Stack, connector: TlsConnector, addr: SocketAddr) -> Resu
 impl Tunnel {
     /// Run DNS, TLS and HTTPS using this exact CONNECT-IP session.
     pub async fn probe(&mut self, cfg: &Config, deadline: Duration) -> Result<Probe> {
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        self.probe_with_roots(cfg, deadline, roots).await
+    }
+
+    pub(crate) async fn probe_with_roots(
+        &mut self,
+        cfg: &Config,
+        deadline: Duration,
+        roots: RootCertStore,
+    ) -> Result<Probe> {
         let (stack, mut tun) = Stack::new(Some(cfg.ipv4.parse()?), Some(cfg.ipv6.parse()?), 1280)?;
         let dns = Dns::tunnel(stack.clone(), &["1.1.1.1:53".parse()?], deadline)?;
         let checks = async {
@@ -76,7 +86,6 @@ impl Tunnel {
                 .iter()
                 .find(|a| a.is_ipv6())
                 .context("missing DNS AAAA record")?;
-            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let client = ClientConfig::builder_with_provider(Arc::new(
                 tokio_rustls::rustls::crypto::ring::default_provider(),
             ))

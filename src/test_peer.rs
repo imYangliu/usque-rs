@@ -310,3 +310,6 @@ pub(crate) fn dns_reply(query: &[u8], records: &[std::net::IpAddr], truncate_a: 
     }
     reply
 }
+
+#[cfg(feature = "netstack")]
+pub(crate) mod credentials;

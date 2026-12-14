@@ -366,3 +366,5 @@ async fn a_burst_wakes_the_waiting_device_only_once() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod http2;
