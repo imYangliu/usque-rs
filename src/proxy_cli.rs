@@ -17,7 +17,8 @@ struct ProxyArgs {
     net: Network,
     #[arg(short, long, default_value = "127.0.0.1")]
     bind: std::net::IpAddr,
-    #[arg(short, long,value_parser=clap::value_parser!(u16).range(1..))]
+    /// Listener port. Use 0 to let the OS assign an available port.
+    #[arg(short, long)]
     port: Option<u16>,
     #[arg(short, long)]
     username: Option<String>,

@@ -270,28 +270,41 @@ fn interrupted_registration_has_an_explicit_local_recovery_path() {
 #[cfg(all(unix, feature = "l4"))]
 #[tokio::test]
 async fn listener_recovers_after_the_child_reaches_its_fd_limit() -> anyhow::Result<()> {
-    use std::{process::Stdio, time::Duration};
+    use std::{net::SocketAddr, process::Stdio, time::Duration};
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpStream,
-        time::{sleep, timeout},
+        time::timeout,
     };
 
     let tmp = tempfile::tempdir()?;
     let config = tmp.path().join("synthetic.json");
     std::fs::write(&config, fixture().to_string())?;
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     // Only the isolated child has a low soft limit. No target dial or DNS lookup.
     let mut child = tokio::process::Command::new("sh")
         .args(["-c", r#"ulimit -n 24 && exec "$@""#, "test"])
         .arg(cli().get_program())
         .arg("-c")
         .arg(config)
-        .args(["l4-socks", "--local-dns=false", "-p"])
-        .arg(addr.port().to_string())
+        .args(["l4-socks", "--local-dns=false", "-p", "0"])
+        .env("RUST_LOG", "info")
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .spawn()?;
+    // Read the bound address from the child. Reserving and releasing a
+    // parent-side port before exec leaves a race with other local processes.
+    let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr: SocketAddr = timeout(Duration::from_secs(5), async {
+        while let Some(line) = logs.next_line().await? {
+            if let Some((_, address)) = line.split_once("SOCKS5 listening on ") {
+                return anyhow::Ok(address.split_whitespace().next().unwrap().parse()?);
+            }
+        }
+        anyhow::bail!("listener exited before reporting its address")
+    })
+    .await??;
+    assert!(addr.ip().is_loopback() && addr.port() != 0);
     let greet = || async {
         let mut client = TcpStream::connect(addr).await?;
         client.write_all(&[5, 1, 0]).await?;
@@ -300,16 +313,7 @@ async fn listener_recovers_after_the_child_reaches_its_fd_limit() -> anyhow::Res
         assert_eq!(reply, [5, 0]);
         anyhow::Ok(client)
     };
-    let mut first = timeout(Duration::from_secs(5), async {
-        loop {
-            assert!(child.try_wait()?.is_none());
-            if let Ok(s) = greet().await {
-                return anyhow::Ok(s);
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+    let mut first = timeout(Duration::from_secs(2), greet()).await??;
     let mut held = Vec::new();
     for _ in 0..24 {
         match timeout(Duration::from_millis(200), greet()).await {
