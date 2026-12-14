@@ -1,5 +1,7 @@
 # usque-rs
 
+English | [简体中文](README.zh-CN.md)
+
 An independent Rust client for Cloudflare WARP over MASQUE. It can create a Linux TUN interface, proxy TCP over HTTP/3 CONNECT, or run a userspace IP stack with SOCKS5 UDP and tunneled DNS. It reads device configurations from [usque Go v5](https://github.com/Diniboy1123/usque/tree/v5.0.0) and earlier Rust builds.
 
 ## Quick start
