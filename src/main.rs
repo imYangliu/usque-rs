@@ -39,7 +39,7 @@ use std::time::Duration;
 use usque_rs::{
     config::Config,
     tls,
-    transport::{Options, IP_SNI},
+    transport::{CongestionControl, Options, IP_SNI},
     tunnel::{IpLink, Tunnel},
 };
 
@@ -168,6 +168,9 @@ struct Network {
     /// Use a fixed UDP payload limit.
     #[arg(long)]
     no_pmtud: bool,
+    /// QUIC congestion controller. BBR2 uses paced UDP transmission.
+    #[arg(long, value_enum, default_value = "cubic")]
+    congestion_control: CongestionControl,
 }
 
 impl Network {
@@ -180,6 +183,7 @@ impl Network {
             connect_timeout: self.connect_timeout,
             max_udp_payload: usize::from(self.max_udp_payload),
             discover_pmtu: !self.no_pmtud,
+            congestion_control: self.congestion_control,
             require_pq,
         };
         opts.validate()?;

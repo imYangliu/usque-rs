@@ -1,7 +1,9 @@
 //! One QUIC connection, driven by one task. All protocol users share the
 //! handshake, certificate pinning, UDP I/O and timer behavior.
+mod pacing;
 use anyhow::{bail, ensure, Context, Result};
 use boring::rand::rand_bytes;
+use pacing::Pending;
 use quiche::h3::{self, NameValue};
 use socket2::SockRef;
 use std::{
@@ -19,6 +21,13 @@ use crate::tls::{Handshake, TlsMaterial};
 pub const IP_SNI: &str = "consumer-masque.cloudflareclient.com";
 pub const L4_SNI: &str = "consumer-masque-proxy.cloudflareclient.com";
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, Eq, PartialEq)]
+pub enum CongestionControl {
+    #[default]
+    Cubic,
+    Bbr2,
+}
+
 #[derive(Clone)]
 pub struct Options {
     pub endpoint: SocketAddr,
@@ -28,6 +37,7 @@ pub struct Options {
     pub keepalive: Duration,
     pub max_udp_payload: usize,
     pub discover_pmtu: bool,
+    pub congestion_control: CongestionControl,
     pub require_pq: bool,
 }
 
@@ -41,6 +51,7 @@ impl Options {
             keepalive: Duration::from_secs(30),
             max_udp_payload: 1452,
             discover_pmtu: true,
+            congestion_control: CongestionControl::default(),
             require_pq: false,
         }
     }
@@ -82,6 +93,10 @@ pub(crate) struct Wire {
     recv: Vec<u8>,
     keepalive: Duration,
     last_tx: Instant,
+    pending: Option<Pending>,
+    release: pacing::Timer,
+    paced: u64,
+    max_late: Duration,
 }
 
 impl Session {
@@ -99,6 +114,10 @@ impl Session {
         config.set_max_idle_timeout(opts.idle_timeout.as_millis().try_into()?);
         config.set_max_send_udp_payload_size(opts.max_udp_payload);
         config.set_max_recv_udp_payload_size(65527);
+        config.set_cc_algorithm(match opts.congestion_control {
+            CongestionControl::Cubic => quiche::CongestionControlAlgorithm::CUBIC,
+            CongestionControl::Bbr2 => quiche::CongestionControlAlgorithm::Bbr2Gcongestion,
+        });
         config.discover_pmtu(opts.discover_pmtu);
         config.set_initial_max_data(10_000_000);
         config.set_initial_max_stream_data_bidi_local(1_000_000);
@@ -168,11 +187,15 @@ impl Wire {
             recv: vec![0; 65535],
             keepalive: opts.keepalive,
             last_tx: Instant::now(),
+            pending: None,
+            release: pacing::Timer::default(),
+            paced: 0,
+            max_late: Duration::ZERO,
         })
     }
 
     async fn handshake(&mut self, info: &Handshake) -> Result<()> {
-        self.flush().await?;
+        self.flush()?;
         while !self.conn.is_established() {
             if let Err(err) = self.wait().await {
                 if let Some(reason) = info.failure() {
@@ -180,7 +203,7 @@ impl Wire {
                 }
                 return Err(err.context("QUIC handshake failed"));
             }
-            self.flush().await?;
+            self.flush()?;
         }
         Ok(())
     }
@@ -202,16 +225,20 @@ impl Wire {
         Ok(())
     }
 
-    // Safe to cancel from select!: no state is mutated before the last await.
+    // A losing branch may arm a timer but never consumes a packet or
+    // discards a pending write. The next poll resumes at the same deadline.
     pub async fn wait(&mut self) -> Result<()> {
         self.check_open()?;
-        let ping = if self.keepalive.is_zero() || !self.conn.is_established() {
-            None
-        } else {
-            self.last_tx.checked_add(self.keepalive)
-        };
+        let ping =
+            if self.pending.is_some() || self.keepalive.is_zero() || !self.conn.is_established() {
+                None
+            } else {
+                self.last_tx.checked_add(self.keepalive)
+            };
         let timer = self.conn.timeout_instant();
-        let next = timer.into_iter().chain(ping).min();
+        let pending = self.pending;
+        let blocked = pending.and_then(|p| p.blocked_until);
+        let next = timer.into_iter().chain(ping).chain(blocked).min();
         let alarm = async {
             match next {
                 Some(time) => sleep_until(time.into()).await,
@@ -219,13 +246,15 @@ impl Wire {
             }
         };
         tokio::select! {
-            result=self.socket.readable()=> {
+            result = self.socket.readable() => {
                 result?;
                 self.receive()?;
             }
-            ()=alarm=>{}
+            () = alarm => {}
+            result = Self::wait_for_send(&self.socket, &mut self.release, pending) => result?,
         }
         let now = Instant::now();
+        ensure!(blocked.is_none_or(|t| now < t), "UDP write stalled");
         if timer.is_some_and(|t| now >= t) {
             self.conn.on_timeout();
         }
@@ -253,22 +282,60 @@ impl Wire {
         Ok(())
     }
 
-    pub async fn flush(&mut self) -> Result<()> {
+    async fn wait_for_send(
+        socket: &UdpSocket,
+        timer: &mut pacing::Timer,
+        pending: Option<Pending>,
+    ) -> io::Result<()> {
+        match pending {
+            Some(p) if p.blocked_until.is_some() => socket.writable().await,
+            Some(p) => {
+                timer.wait(p.at).await;
+                Ok(())
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    // Do not call conn.send() again until the previous bytes have left the
+    // shared send buffer. Return to the driver instead of sleeping in flush.
+    pub fn flush(&mut self) -> Result<()> {
         loop {
-            let n = match self.conn.send(&mut self.send) {
-                Ok((n, _)) => n,
-                Err(quiche::Error::Done) => break,
-                Err(e) => return Err(e.into()),
+            let fresh = self.pending.is_none();
+            let mut packet = match self.pending.take() {
+                Some(pending) => pending,
+                None => match self.conn.send(&mut self.send) {
+                    Ok((len, info)) => Pending {
+                        len,
+                        at: info.at,
+                        blocked_until: None,
+                    },
+                    Err(quiche::Error::Done) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                },
             };
-            let packet = &self.send[..n];
-            let result = match self.socket.try_send(packet) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    timeout(Duration::from_secs(2), self.socket.send(packet))
-                        .await
-                        .context("UDP write stalled")?
-                }
-                r => r,
-            };
+            let now = Instant::now();
+            if packet.at > now {
+                self.paced += u64::from(fresh);
+                self.pending = Some(packet);
+                return Ok(());
+            }
+            ensure!(
+                packet.blocked_until.is_none_or(|end| now < end),
+                "UDP write stalled"
+            );
+            let n = packet.len;
+            let result = self.socket.try_send(&self.send[..n]);
+            if result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            {
+                packet
+                    .blocked_until
+                    .get_or_insert(now + Duration::from_secs(2));
+                self.pending = Some(packet);
+                return Ok(());
+            }
             // A PMTU probe can exceed the local link limit. Let quiche
             // observe this as a lost probe and reduce the size.
             #[cfg(target_os = "linux")]
@@ -281,15 +348,38 @@ impl Wire {
             }
             ensure!(result? == n, "short UDP write");
             self.last_tx = Instant::now();
+            self.max_late = self
+                .max_late
+                .max(self.last_tx.saturating_duration_since(packet.at));
         }
-        Ok(())
     }
 
     pub async fn close(&mut self) {
+        if self.paced > 0 {
+            log::debug!(
+                "QUIC paced_packets={} max_send_lag_us={}",
+                self.paced,
+                self.max_late.as_micros()
+            );
+        }
+        if self.conn.is_closed() || self.conn.is_draining() {
+            self.pending = None;
+            return;
+        }
         let _ = self
             .conn
             .close(true, h3::WireErrorCode::NoError as u64, b"");
-        let _ = self.flush().await;
+        // Bound graceful shutdown even if the UDP socket stays full.
+        let _ = timeout(Duration::from_millis(100), async {
+            loop {
+                self.flush()?;
+                if self.pending.is_none() {
+                    return anyhow::Ok(());
+                }
+                Self::wait_for_send(&self.socket, &mut self.release, self.pending).await?;
+            }
+        })
+        .await;
     }
 }
 
@@ -308,6 +398,93 @@ mod tests {
     use crate::config::Config;
     use crate::tls::{prepare_tls_material, KeyType};
     use base64::Engine;
+
+    #[tokio::test]
+    async fn a_delayed_datagram_is_neither_overwritten_nor_replayed() -> Result<()> {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+        let opts = Options::new(receiver.local_addr()?, "localhost");
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+        config.set_application_protos(h3::APPLICATION_PROTOCOL)?;
+        let mut wire = Wire::open(&opts, &mut config).await?;
+        wire.socket.writable().await?;
+        let at = Instant::now() + Duration::from_millis(60);
+        wire.send[..4].copy_from_slice(b"test");
+        wire.pending = Some(Pending {
+            len: 4,
+            at,
+            blocked_until: None,
+        });
+        // Simulate application activity repeatedly calling flush while waiting.
+        for _ in 0..8 {
+            wire.flush()?;
+            assert_eq!(&wire.send[..4], b"test");
+        }
+        let mut buf = [0; 1500];
+        assert_eq!(
+            receiver.try_recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        tokio::select! {
+            biased;
+            r = wire.wait() => anyhow::bail!("unexpected early event {r:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(wire.pending.unwrap().at, at);
+        timeout(Duration::from_secs(1), async {
+            while wire.pending.is_some() {
+                wire.wait().await?;
+                wire.flush()?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        assert!(Instant::now() >= at);
+        let n = timeout(Duration::from_millis(200), receiver.recv(&mut buf)).await??;
+        assert_eq!(&buf[..n], b"test");
+        wire.flush()?;
+        while let Ok(n) = receiver.try_recv(&mut buf) {
+            assert_ne!(&buf[..n], b"test");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_write_deadline_and_shutdown_are_bounded() -> Result<()> {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+        let opts = Options::new(receiver.local_addr()?, "localhost");
+        let mut cfg = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+        cfg.set_application_protos(h3::APPLICATION_PROTOCOL)?;
+        let mut wire = Wire::open(&opts, &mut cfg).await?;
+        wire.pending = Some(Pending {
+            len: 1,
+            at: Instant::now(),
+            blocked_until: Some(Instant::now()),
+        });
+        assert!(wire.flush().unwrap_err().to_string().contains("stalled"));
+        wire.pending = Some(Pending {
+            len: 1,
+            at: Instant::now() + Duration::from_secs(10),
+            blocked_until: None,
+        });
+        timeout(Duration::from_millis(500), wire.close()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cubic_stays_the_default_and_bbr2_is_opt_in() -> Result<()> {
+        let mut peer = crate::test_peer::Peer::start(true, false).await?;
+        assert_eq!(peer.options.congestion_control, CongestionControl::Cubic);
+        for strategy in [CongestionControl::Cubic, CongestionControl::Bbr2] {
+            peer.options.congestion_control = strategy;
+            let mut session = Session::connect(&peer.tls, &peer.options, false).await?;
+            assert_eq!(
+                session.wire.conn.gcongestion_enabled(),
+                Some(strategy == CongestionControl::Bbr2)
+            );
+            session.wire.close().await;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn silent_peer_cannot_hold_the_client_past_the_handshake_deadline() {

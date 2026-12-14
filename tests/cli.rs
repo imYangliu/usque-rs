@@ -15,6 +15,8 @@ fn compatibility_flags_parse_before_or_after_the_command() {
             "nativetun",
             "-i",
             "0",
+            "--congestion-control",
+            "bbr2",
             "-k",
             "30",
             "--always-reconnect",

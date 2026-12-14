@@ -163,7 +163,7 @@ impl Worker {
             if let Some(r) = next.take().filter(|r| !r.reply.is_closed()) {
                 *next = self.submit(r);
             }
-            self.session.wire.flush().await?;
+            self.session.wire.flush()?;
             tokio::select! {
                 result=self.wait()=>result?,
                 incoming=requests.recv(),if next.is_none()=>{
@@ -177,11 +177,11 @@ impl Worker {
     async fn drain(mut self) {
         let result = async {
             while !self.streams.is_empty() {
-                self.session.wire.flush().await?;
+                self.session.wire.flush()?;
                 self.wait().await?;
                 self.pump()?;
             }
-            self.session.wire.flush().await
+            self.session.wire.flush()
         }
         .await;
         if let Err(e) = result {

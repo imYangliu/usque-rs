@@ -120,7 +120,7 @@ async fn refused_and_abandoned_streams_are_reclaimed_on_a_live_session() -> anyh
             };
             while let Some(unsubmitted) = worker.submit(pending) {
                 pending = unsubmitted;
-                worker.session.wire.flush().await?;
+                worker.session.wire.flush()?;
                 worker.wait().await?;
                 worker.pump()?;
             }
@@ -132,14 +132,14 @@ async fn refused_and_abandoned_streams_are_reclaimed_on_a_live_session() -> anyh
                     worker.pump()?;
                     break;
                 }
-                worker.session.wire.flush().await?;
+                worker.session.wire.flush()?;
                 worker.wait().await?;
             }
             assert!(!worker.retiring);
             assert!(worker.streams.is_empty());
         }
         while !worker.resets.is_empty() {
-            worker.session.wire.flush().await?;
+            worker.session.wire.flush()?;
             worker.wait().await?;
             worker.pump()?;
         }
@@ -231,7 +231,7 @@ async fn cancellation_wakes_a_session_without_incoming_data() -> anyhow::Result<
             reply
         })
         .is_none());
-    worker.session.wire.flush().await?;
+    worker.session.wire.flush()?;
     timeout(Duration::from_secs(2), peer.requests.recv())
         .await?
         .unwrap();

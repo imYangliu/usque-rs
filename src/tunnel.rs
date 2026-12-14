@@ -162,7 +162,7 @@ impl Tunnel {
         };
         loop {
             tunnel.control()?;
-            tunnel.session.wire.flush().await?;
+            tunnel.session.wire.flush()?;
             let session = &tunnel.session;
             if tunnel.established && session.h3.peer_settings_raw().is_some() {
                 ensure!(
@@ -363,7 +363,7 @@ impl Tunnel {
             }
             // Flush before waiting: the very first DNS query may be the
             // only packet this application ever submits.
-            self.session.wire.flush().await?;
+            self.session.wire.flush()?;
             self.drain(dev.writer()).await?;
             let can_read = !self.session.wire.conn.is_dgram_send_queue_full();
             tokio::select! {
