@@ -75,39 +75,56 @@ pub fn prepare_outgoing(buf: &mut [u8]) -> Result<u8, PacketError> {
     Ok(version)
 }
 
-/// Calculate IPv4 header checksum (RFC 791).
-/// The header slice must be exactly 20 bytes (no options) or at least
-/// the IHL-indicated length. We compute over the full IHL length.
+// The data is bounded by one IP packet. Add native words so a long
+// payload needs just one byte-order conversion after the carry fold.
+pub(crate) fn checksum(data: &[u8], seed: u16) -> u16 {
+    let (words, tail) = data.as_chunks::<2>();
+    let mut sum = words
+        .iter()
+        .map(|&w| u32::from(u16::from_ne_bytes(w)))
+        .sum::<u32>()
+        + u32::from(seed.to_be());
+    if let [last] = tail {
+        sum += u32::from(u16::from_ne_bytes([*last, 0]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !u16::from_be(sum as u16)
+}
+
+/// The caller validates the IHL and supplies a zero checksum field.
 fn calculate_ipv4_checksum(header: &[u8]) -> u16 {
-    let ihl = ((header[0] & 0x0F) as usize) * 4;
-    let len = ihl.min(header.len());
-    let mut sum: u32 = 0;
-
-    let mut i = 0;
-    while i < len {
-        if i == 10 {
-            i += 2; // skip checksum field
-            continue;
-        }
-        let word = if i + 1 < len {
-            u16::from_be_bytes([header[i], header[i + 1]])
-        } else {
-            u16::from_be_bytes([header[i], 0])
-        };
-        sum += u32::from(word);
-        i += 2;
-    }
-
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    !(sum as u16)
+    let ihl = usize::from(header[0] & 0x0f) * 4;
+    checksum(&header[..ihl], 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksum_matches_a_big_endian_reference() {
+        let mut bytes: Vec<_> = (0..65576).map(|i| (i ^ (i >> 7)) as u8).collect();
+        for all_ones in [false, true] {
+            if all_ones {
+                bytes.fill(255);
+            }
+            for n in [0, 1, 2, 3, 17, 20, 39, 1240, 1451, 65535, 65575] {
+                let data = &bytes[1..1 + n];
+                for seed in [0u16, 17, 0x1234, u16::MAX] {
+                    let mut sum = u64::from(seed);
+                    for pair in data.chunks(2) {
+                        sum += (u64::from(pair[0]) << 8) + u64::from(*pair.get(1).unwrap_or(&0));
+                    }
+                    while sum > 0xffff {
+                        sum = (sum & 0xffff) + (sum >> 16);
+                    }
+                    assert_eq!(checksum(data, seed), !(sum as u16));
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_ipv4_checksum() {

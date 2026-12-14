@@ -1,3 +1,5 @@
+use crate::packet::checksum;
+
 const IPV4_HEADER_LEN: usize = 20;
 const IPV6_HEADER_LEN: usize = 40;
 const ICMP_HEADER_LEN: usize = 8;
@@ -43,7 +45,7 @@ fn compose_icmpv4_too_large(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     pkt[12..16].copy_from_slice(&original[16..20]); // swap src/dst
     pkt[16..20].copy_from_slice(&original[12..16]);
 
-    let ip_checksum = ipv4_checksum(&pkt[..IPV4_HEADER_LEN]);
+    let ip_checksum = checksum(&pkt[..IPV4_HEADER_LEN], 0);
     pkt[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     let icmp_start = IPV4_HEADER_LEN;
@@ -52,7 +54,7 @@ fn compose_icmpv4_too_large(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     pkt[icmp_start + 6..icmp_start + 8].copy_from_slice(&mtu.to_be_bytes()); // next-hop MTU
     pkt[icmp_start + ICMP_HEADER_LEN..].copy_from_slice(icmp_data);
 
-    let icmp_cksum = internet_checksum(&pkt[icmp_start..]);
+    let icmp_cksum = checksum(&pkt[icmp_start..], 0);
     pkt[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_cksum.to_be_bytes());
 
     Some(pkt)
@@ -84,89 +86,12 @@ fn compose_icmpv6_too_large(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     pkt[icmp_start + 1] = 0;
     pkt[icmp_start + 4..icmp_start + 8].copy_from_slice(&u32::from(mtu).to_be_bytes());
     pkt[icmp_start + ICMP_HEADER_LEN..].copy_from_slice(icmp_data);
-    let cksum = icmpv6_checksum(
-        &pkt[8..24],  // src
-        &pkt[24..40], // dst
-        &pkt[icmp_start..],
-    );
+    // Both addresses precede the ICMPv6 message. Add the remaining
+    // pseudo-header words (payload length and next header) as the seed.
+    let cksum = checksum(&pkt[8..], payload_len as u16 + u16::from(pkt[6]));
     pkt[icmp_start + 2..icmp_start + 4].copy_from_slice(&cksum.to_be_bytes());
 
     Some(pkt)
-}
-
-fn ipv4_checksum(header: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i < header.len() {
-        if i == 10 {
-            i += 2;
-            continue;
-        }
-        let word = if i + 1 < header.len() {
-            u16::from_be_bytes([header[i], header[i + 1]])
-        } else {
-            u16::from_be_bytes([header[i], 0])
-        };
-        sum += u32::from(word);
-        i += 2;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn internet_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i < data.len() {
-        let word = if i + 1 < data.len() {
-            u16::from_be_bytes([data[i], data[i + 1]])
-        } else {
-            u16::from_be_bytes([data[i], 0])
-        };
-        sum += u32::from(word);
-        i += 2;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn icmpv6_checksum(src: &[u8], dst: &[u8], icmpv6_data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-
-    for i in (0..16).step_by(2) {
-        sum += u32::from(u16::from_be_bytes([src[i], src[i + 1]]));
-    }
-    for i in (0..16).step_by(2) {
-        sum += u32::from(u16::from_be_bytes([dst[i], dst[i + 1]]));
-    }
-    let len = icmpv6_data.len() as u32;
-    sum += len >> 16;
-    sum += len & 0xFFFF;
-    sum += 58u32; // next header
-
-    let mut i = 0;
-    while i < icmpv6_data.len() {
-        if i == 2 {
-            i += 2; // skip checksum field
-            continue;
-        }
-        let word = if i + 1 < icmpv6_data.len() {
-            u16::from_be_bytes([icmpv6_data[i], icmpv6_data[i + 1]])
-        } else {
-            u16::from_be_bytes([icmpv6_data[i], 0])
-        };
-        sum += u32::from(word);
-        i += 2;
-    }
-
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 #[cfg(test)]
@@ -219,7 +144,7 @@ mod tests {
         assert_eq!(mtu_val, 512);
 
         // Verify ICMP checksum
-        let cksum = internet_checksum(icmp);
+        let cksum = checksum(icmp, 0);
         assert_eq!(cksum, 0, "ICMP checksum should verify to 0");
     }
 
@@ -273,6 +198,17 @@ mod tests {
         // MTU field (32-bit, bytes 4-7)
         let mtu_val = u32::from_be_bytes([icmp[4], icmp[5], icmp[6], icmp[7]]);
         assert_eq!(mtu_val, 1280);
+    }
+
+    #[test]
+    fn icmpv6_checksum_includes_the_pseudo_header_and_odd_tail() {
+        let mut original = make_ipv6_packet(41, [1; 16], [2; 16]);
+        original[40] = 0xab;
+        let resp = compose_icmp_too_large(&original, 1280).unwrap();
+        let mut data = resp[8..40].to_vec();
+        data.extend_from_slice(&[0, 0, 0, 49, 0, 0, 0, 58]);
+        data.extend_from_slice(&resp[40..]);
+        assert_eq!(checksum(&data, 0), 0);
     }
 
     #[test]
